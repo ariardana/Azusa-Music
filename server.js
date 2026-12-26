@@ -775,7 +775,7 @@ async function getVisitorData(force = false) {
 
 /* One player attempt. Resolves the stream object, rejects with a short
    status string (never the stream URL) for the final 502 message. */
-async function tryStreamClient(videoId, { client, ua, clientId }, visitorData) {
+async function tryStreamClient(videoId, { client, ua, clientId }, visitorData, poToken) {
   const c = visitorData ? { ...client, visitorData } : client;
   let res;
   try {
@@ -797,7 +797,8 @@ async function tryStreamClient(videoId, { client, ua, clientId }, visitorData) {
         body: JSON.stringify({
           context: { client: c },
           videoId,
-          playbackContext: { contentPlaybackContext: { signatureTimestamp: 20000 } },
+          playbackContext: { contentPlaybackContext: { signatureTimestamp: await getSignatureTimestamp() } },
+          ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
           contentCheckOk: true,
           racyCheckOk: true,
         }),
@@ -837,11 +838,107 @@ async function tryStreamClient(videoId, { client, ua, clientId }, visitorData) {
   };
 }
 
+
+/* --- poToken (proof-of-origin) minting, approved by Ari 2026-12-27 ---
+   Datacenter IPs (Vercel) get LOGIN_REQUIRED from every anonymous
+   client above. A poToken minted via BotGuard (bgutils-js + jsdom,
+   the same flow the web player uses) is the remaining lever: proven
+   from the VM 2026-12-27 — integrity token TTL 12h, mint ~1s cold,
+   WEB_REMIX/WEB player OK with token + current signatureTimestamp,
+   VISIONOS/ANDROID_VR accept the token and still return direct
+   itag-140 URLs answering Range 206. Whether it lifts the
+   datacenter block is only provable live on Vercel (token may be
+   bound to egress IP). Minted lazily, only after the plain chain
+   fails, cached per process; any failure falls back to the 502. */
+const POT_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
+let potMinterCache = { minter: null, t: 0 };
+let potMintInFlight = null;
+async function mintPoToken(videoId) {
+  if (potMinterCache.minter && Date.now() - potMinterCache.t < 6 * 60 * 60 * 1000) {
+    return potMinterCache.minter.mintAsWebsafeString(videoId);
+  }
+  if (!potMintInFlight) {
+    potMintInFlight = (async () => {
+      const { JSDOM } = require('jsdom');
+      const { BotGuardClient, getChallenge } = await import('bgutils-js/botguard');
+      const { WebPoMinter } = await import('bgutils-js/webpo');
+      const { GOOG_API_KEY } = await import('bgutils-js/utils');
+      const dom = new JSDOM('<!DOCTYPE html><html><head></head><body></body></html>', {
+        url: 'https://www.youtube.com/', pretendToBeVisual: true,
+      });
+      globalThis.window = dom.window;
+      globalThis.document = dom.window.document;
+      try {
+        Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
+      } catch { /* keep Node navigator */ }
+      const challenge = await getChallenge({ requestKey: POT_REQUEST_KEY, fetchFunction: fetch });
+      let interpreter = challenge.interpreterJavascript
+        && challenge.interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue;
+      if (!interpreter && challenge.interpreterUrl) {
+        const u = challenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+        interpreter = await (await fetchTimeout(`https:${u}`, {}, STREAM_TIMEOUT_MS)).text();
+      }
+      if (!interpreter) throw new Error('no BotGuard interpreter');
+      new Function(interpreter)();
+      const botguard = await BotGuardClient.create({
+        globalName: challenge.globalName, globalObject: globalThis, program: challenge.program,
+      });
+      const webPoSignalOutput = [];
+      const botguardResponse = await botguard.snapshot({ webPoSignalOutput });
+      const res = await fetchTimeout(
+        'https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/GenerateIT',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json+protobuf',
+            'x-goog-api-key': GOOG_API_KEY,
+            'x-user-agent': 'grpc-web-javascript/0.1',
+          },
+          body: JSON.stringify([POT_REQUEST_KEY, botguardResponse]),
+        },
+        STREAM_TIMEOUT_MS
+      );
+      if (!res.ok) throw new Error(`GenerateIT ${res.status}`);
+      const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await res.json();
+      if (!integrityToken) throw new Error('no integrity token');
+      const minter = await WebPoMinter.create(
+        { integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken },
+        webPoSignalOutput
+      );
+      potMinterCache = { minter, t: Date.now() };
+      return minter;
+    })().finally(() => { potMintInFlight = null; });
+  }
+  const minter = await potMintInFlight;
+  return minter.mintAsWebsafeString(videoId);
+}
+
+/* signatureTimestamp must match the current player JS or web clients
+   answer UNPLAYABLE "page needs to be reloaded". Scraped from the
+   watch page's base.js, cached 6h, hardcoded fallback. */
+let stsCache = { v: 20802, t: 0 };
+async function getSignatureTimestamp() {
+  if (Date.now() - stsCache.t < 6 * 60 * 60 * 1000 && stsCache.t) return stsCache.v;
+  try {
+    const page = await (await fetchTimeout('https://www.youtube.com/watch?v=dQw4w9WgXcQ', {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140 Safari/537.36' },
+    }, STREAM_TIMEOUT_MS)).text();
+    const jsUrl = (page.match(/"jsUrl":"([^"]+)"/) || [])[1];
+    if (jsUrl) {
+      const js = await (await fetchTimeout(`https://www.youtube.com${jsUrl}`, {}, 15_000)).text();
+      const sts = Number((js.match(/signatureTimestamp:(\d+)/) || [])[1]);
+      if (sts) stsCache = { v: sts, t: Date.now() };
+    }
+  } catch { /* fallback stays */ }
+  if (!stsCache.t) stsCache.t = Date.now();
+  return stsCache.v;
+}
+
 async function fetchStreamUrl(videoId) {
   const statuses = [];
-  const attempt = async (def, vd) => {
+  const attempt = async (def, vd, poToken) => {
     try {
-      return await tryStreamClient(videoId, def, vd);
+      return await tryStreamClient(videoId, def, vd, poToken);
     } catch (e) {
       statuses.push(e.message);
       return null;
@@ -849,7 +946,8 @@ async function fetchStreamUrl(videoId) {
   };
   let vd = null;
   try { vd = await getVisitorData(); } catch { /* fall through without */ }
-  if (vd) {
+  const forcePot = process.env.AZUSA_FORCE_POT === '1'; // test hook: skip plain chain
+  if (vd && !forcePot) {
     // VR first (best datacenter track record), then IOS+ANDROID in
     // parallel, then VR once more with a fresh visitorData in case the
     // cached one got flagged. Worst case ~7+7+7s + guide, under 25s.
@@ -871,13 +969,23 @@ async function fetchStreamUrl(videoId) {
         if (retry) return retry;
       }
     } catch { /* keep original statuses */ }
-  } else {
+  } else if (!forcePot) {
     const pair = await Promise.all([
       attempt(STREAM_CLIENTS.ios, null),
       attempt(STREAM_CLIENTS.android, null),
     ]);
     const hit = pair.find(Boolean);
     if (hit) return hit;
+  }
+  // Last resort: mint a poToken and retry the direct-URL clients with
+  // it. This is the datacenter path; locally it rarely runs.
+  try {
+    const poToken = await mintPoToken(videoId);
+    const withPot = await attempt(STREAM_CLIENTS.visionos, vd, poToken)
+      || await attempt(STREAM_CLIENTS.vr, vd, poToken);
+    if (withPot) return withPot;
+  } catch (e) {
+    statuses.push(`poToken mint failed (${e.message})`);
   }
   throw new HttpError(502, `Audio stream unavailable: ${statuses[statuses.length - 1] || 'no client worked'}`);
 }
