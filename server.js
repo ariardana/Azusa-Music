@@ -1,9 +1,10 @@
 /* Azusa Music - backend proxy for YouTube Music API + LRCLIB lyrics */
 const express = require('express');
 const path = require('path');
+const { registerSpotifyRoutes } = require('./spotify');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '16kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const YTM = 'https://music.youtube.com/youtubei/v1';
@@ -945,6 +946,9 @@ app.get('/api/thumb', async (req, res) => {
     res.status(500).end();
   }
 });
+
+/* Spotify personal recommendations (cookie stays per-request, never stored) */
+registerSpotifyRoutes(app);
 
 app.use((req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 

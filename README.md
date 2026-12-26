@@ -54,6 +54,13 @@ Di Chrome, aktifkan **⋮ → Situs desktop** jika ingin hasil serupa.
 - Rak YouTube Music
 - Carousel geser; di desktop ada panah
 
+### Rekomendasi personal Spotify (opsional)
+Di **Pengaturan → Spotify** kamu bisa menghubungkan akun Spotify sendiri supaya rak rekomendasi personal dan playlist Spotify kamu tampil di Beranda. Lagu yang diklik dicarikan padanannya di YouTube Music lalu diputar seperti biasa.
+
+Caranya meniru pendekatan plugin Spotify untuk [Spotube](https://spotube.cc) ([sonic-liberation/spotube-plugin-spotify](https://github.com/sonic-liberation/spotube-plugin-spotify)) — terima kasih atas inspirasinya; implementasi di sini ditulis ulang dari nol dalam JavaScript. Azusa Music tidak berafiliasi dengan Spotify atau Spotube.
+
+Karena ini web (bukan aplikasi), login otomatis tidak bisa: kamu menempel cookie sesi `sp_dc` dari browser desktop secara manual (panduan ada di Pengaturan). Cookie itu setara kunci sesi akun — hanya disimpan di browser perangkatmu, tidak ikut file backup, dan tidak disimpan di server. API yang dipakai tidak resmi, jadi fitur ini bisa berhenti bekerja sewaktu-waktu kalau Spotify mengubah protokolnya.
+
 ### Search
 - Saran otomatis saat mengetik
 - Filter: All, Songs, Videos, Albums, Artists, Playlists
@@ -147,6 +154,7 @@ Atau di dashboard Vercel: **Import Git Repository** → pilih `ariardana/Azusa-M
 Azusa-Music/
 ├── public/           # website (HTML, CSS, JS, logo)
 ├── server.js         # API: YouTube Music, lirik, download
+├── spotify.js        # API: rekomendasi personal Spotify (opsional)
 ├── api/index.js      # entry Vercel
 ├── vercel.json
 ├── package.json

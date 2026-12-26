@@ -1585,3 +1585,13 @@ html[data-accent="red"] .logo-img, html[data-accent="red"] .splash-logo { filter
 .set-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .accent-dot { width: 38px; height: 38px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
 .accent-dot.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--text); }
+
+/* Spotify personal */
+.sp-note { color: var(--muted); font-size: 13.5px; line-height: 1.5; margin-bottom: 10px; }
+.sp-note .pill-btn { margin-left: 8px; }
+.sp-guide { color: var(--muted); font-size: 12.5px; line-height: 1.55; margin-top: 12px; }
+.sp-warn { color: var(--muted); font-size: 12.5px; line-height: 1.55; margin-top: 8px; }
+.sp-status { display: flex; align-items: center; gap: 8px; font-size: 13.5px; margin-bottom: 10px; }
+.sp-dot { width: 9px; height: 9px; border-radius: 50%; background: #1ed760; flex-shrink: 0; }
+.sp-head { font-size: 13px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 6px 0 2px; }
+.sp-track { cursor: pointer; }
