@@ -934,7 +934,7 @@ async function getSignatureTimestamp() {
   return stsCache.v;
 }
 
-async function fetchStreamUrl(videoId) {
+async function fetchStreamUrl(videoId, clientPot) {
   const statuses = [];
   const attempt = async (def, vd, poToken) => {
     try {
@@ -946,6 +946,14 @@ async function fetchStreamUrl(videoId) {
   };
   let vd = null;
   try { vd = await getVisitorData(); } catch { /* fall through without */ }
+  // Token dari browser user (IP residensial) dicoba paling dulu:
+  // eksperimen Ari 2026-12-27, token server tidak mengangkat blokir
+  // datacenter. Gagal -> rantai biasa -> mint server -> 502.
+  if (clientPot) {
+    const hit = await attempt(STREAM_CLIENTS.visionos, vd, clientPot)
+      || await attempt(STREAM_CLIENTS.vr, vd, clientPot);
+    if (hit) return hit;
+  }
   const forcePot = process.env.AZUSA_FORCE_POT === '1'; // test hook: skip plain chain
   if (vd && !forcePot) {
     // VR first (best datacenter track record), then IOS+ANDROID in
@@ -992,7 +1000,12 @@ async function fetchStreamUrl(videoId) {
 
 app.get('/api/stream', route(async (req, res) => {
   const videoId = queryString(req, 'v', { required: true, max: 20, pattern: VIDEO_ID_RE });
-  const data = await cached(`stream_${videoId}`, STREAM_TTL_MS, () => fetchStreamUrl(videoId));
+  // poToken dari browser user; format websafe base64, jangan pernah di-log.
+  const potRaw = typeof req.query.pot === 'string' ? req.query.pot : '';
+  const clientPot = /^[A-Za-z0-9_-]{20,1024}$/.test(potRaw) ? potRaw : null;
+  const data = clientPot
+    ? await fetchStreamUrl(videoId, clientPot)
+    : await cached(`stream_${videoId}`, STREAM_TTL_MS, () => fetchStreamUrl(videoId));
   res.setHeader('Cache-Control', 'private, max-age=300');
   res.json(data);
 }));

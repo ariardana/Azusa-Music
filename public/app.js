@@ -1435,12 +1435,83 @@ function fallbackToIframe(song, loadId, startAt = 0) {
   toast('Background stream unavailable — playing video instead');
   startIframe(song, loadId, startAt, Player.wantPlay);
 }
+
+/* --- poToken di-mint di browser user (ide Ari: "pake ip gw aja") ---
+   Token server tidak mengangkat blokir IP datacenter Vercel, jadi
+   mint dilakukan di Chrome HP user: IP residensial + browser asli.
+   bgutils-js dimuat dari CDN hanya saat mode Latar dipakai; WAA
+   (jnn-pa.googleapis.com) mengizinkan CORS dari origin ini
+   (terverifikasi OPTIONS 2026-12-27), jadi tanpa proxy. Minter
+   di-cache di memori 6 jam; gagal mint -> stream tanpa token. */
+const POT_CDN = 'https://cdn.jsdelivr.net/npm/bgutils-js@4.0.3/dist/exports/';
+const POT_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
+let potMinter = null, potMinterAt = 0, potMintInFlight = null;
+async function createBrowserMinter() {
+  const [{ BotGuardClient, getChallenge }, { WebPoMinter }, { GOOG_API_KEY }] = await Promise.all([
+    import(POT_CDN + 'botguard.js'),
+    import(POT_CDN + 'webpo.js'),
+    import(POT_CDN + 'utils.js'),
+  ]);
+  const challenge = await getChallenge({ requestKey: POT_REQUEST_KEY, fetchFunction: fetch });
+  let interpreter = challenge.interpreterJavascript
+    && challenge.interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue;
+  if (!interpreter && challenge.interpreterUrl) {
+    const u = challenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+    interpreter = await (await fetch('https:' + u)).text();
+  }
+  if (!interpreter) throw new Error('no interpreter');
+  new Function(interpreter)();
+  const botguard = await BotGuardClient.create({
+    globalName: challenge.globalName, globalObject: window, program: challenge.program,
+  });
+  const webPoSignalOutput = [];
+  const botguardResponse = await botguard.snapshot({ webPoSignalOutput });
+  const res = await fetch('https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/GenerateIT', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json+protobuf',
+      'x-goog-api-key': GOOG_API_KEY,
+      'x-user-agent': 'grpc-web-javascript/0.1',
+    },
+    body: JSON.stringify([POT_REQUEST_KEY, botguardResponse]),
+  });
+  if (!res.ok) throw new Error('GenerateIT ' + res.status);
+  const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await res.json();
+  if (!integrityToken) throw new Error('no integrity token');
+  return WebPoMinter.create(
+    { integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken },
+    webPoSignalOutput
+  );
+}
+async function mintBrowserPoToken(videoId) {
+  if (typeof window !== 'undefined' && window.__azusaMintPot) {
+    return window.__azusaMintPot(videoId); // hook tes jsdom
+  }
+  const work = (async () => {
+    if (!potMinter || Date.now() - potMinterAt > 6 * 60 * 60 * 1000) {
+      if (!potMintInFlight) {
+        potMintInFlight = createBrowserMinter()
+          .then((m) => { potMinter = m; potMinterAt = Date.now(); return m; })
+          .finally(() => { potMintInFlight = null; });
+      }
+      await potMintInFlight;
+    }
+    return potMinter.mintAsWebsafeString(videoId);
+  })();
+  // Jangan tahan pemutaran: mint lambat/gagal -> tanpa token.
+  return Promise.race([
+    work,
+    new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+  ]).catch(() => null);
+}
 async function startAudio(song, loadId, startAt = 0, autoplay = true) {
   const a = ensureAudio();
   applyAudioSettings();
   let data;
   try {
-    data = await api(`/api/stream?v=${encodeURIComponent(song.videoId)}`);
+    const pot = await mintBrowserPoToken(song.videoId);
+    data = await api(`/api/stream?v=${encodeURIComponent(song.videoId)}`
+      + (pot ? `&pot=${encodeURIComponent(pot)}` : ''));
   } catch {
     fallbackToIframe(song, loadId, startAt);
     return;
