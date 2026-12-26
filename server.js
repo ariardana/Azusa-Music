@@ -1,8 +1,50 @@
-/* Azusa Music - backend proxy for YouTube Music API + LRCLIB lyrics */
+/* ============================================================
+   Azusa Music — backend
+   Proxy/normalizer for the YouTube Music InnerTube API, plus
+   lyrics (LRCLIB & friends), SponsorBlock segments, a thumbnail
+   proxy, and MP3 conversion orchestration (loader.to).
+
+   Layout:
+     1. constants & app setup
+     2. errors / input validation helpers
+     3. upstream HTTP client (timeouts, error mapping)
+     4. response cache
+     5. InnerTube response parsers
+     6. routes (catalog, playback, resolve, download, lyrics, thumb)
+     7. 404 / SPA fallback / export
+
+   Spotify login is OAuth PKCE handled entirely in the browser
+   (public/spotify-oauth.js); this server never sees or stores
+   Spotify tokens. The only Spotify-related job here is serving
+   the SPA shell at /spotify-callback.
+   ============================================================ */
 const express = require('express');
 const path = require('path');
 
+/* ---------------- 1. constants & app setup ---------------- */
+
+// Every upstream call gets a hard timeout so a hung third party can
+// never hang a request (or a Vercel function) with it.
+const YTM_TIMEOUT_MS = 12_000; // YouTube Music InnerTube
+const LYRICS_TIMEOUT_MS = 4_500; // per lyrics provider (several run in parallel)
+const SPONSORBLOCK_TIMEOUT_MS = 8_000;
+const DOWNLOAD_TIMEOUT_MS = 15_000; // converter start/poll
+const THUMB_TIMEOUT_MS = 10_000;
+const THUMB_MAX_BYTES = 5 * 1024 * 1024;
+
+// Cache TTLs for the slow-changing catalog pages.
+const HOME_TTL_MS = 10 * 60 * 1000;
+const CHARTS_TTL_MS = 30 * 60 * 1000;
+const MOODS_TTL_MS = 60 * 60 * 1000;
+
+// Input shapes. IDs are InnerTube identifiers (videoId, playlistId,
+// browseId, ...): word characters and dashes only.
+const VIDEO_ID_RE = /^[\w-]{6,20}$/;
+const ID_RE = /^[\w-]{2,128}$/; // playlistId / browseId / channel id
+const PARAMS_RE = /^[\w\-+/=]{1,1024}$/; // opaque InnerTube params token
+
 const app = express();
+app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -11,6 +53,58 @@ app.get('/spotify-callback', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
+/* ---------------- 2. errors / validation helpers ----------------
+   All API errors are JSON: { error: "..." } with a meaningful status:
+   400 bad input, 404 unknown /api path, 502 upstream failure,
+   504 upstream timeout, 500 anything unexpected (message not leaked). */
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const badRequest = (message) => {
+  throw new HttpError(400, message);
+};
+
+function sendError(res, e) {
+  if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
+  // Log server-side for debugging, but strip URLs: upstream URLs can
+  // carry API keys (loader.to) and must never end up in logs.
+  const detail = String((e && e.message) || e).replace(/https?:\/\/\S+/g, '[url]');
+  console.error('[api] unexpected error:', detail);
+  return res.status(500).json({ error: 'Internal server error' });
+}
+
+/* Wrap an async route handler so thrown HttpErrors (validation,
+   upstream mapping) become the JSON error format above. */
+const route = (fn) => (req, res) => {
+  Promise.resolve(fn(req, res)).catch((e) => {
+    if (!res.headersSent) sendError(res, e);
+  });
+};
+
+/**
+ * Read one query parameter as a validated string.
+ * Throws 400 when a required parameter is missing/empty, the value is
+ * not a plain string (e.g. ?q[]=x), it exceeds `max` characters, or it
+ * does not match `pattern`. Returns '' for an absent optional parameter.
+ */
+function queryString(req, name, { required = false, max = 512, pattern = null, trim = false } = {}) {
+  let value = req.query[name];
+  if (value === undefined || value === '') {
+    if (required) badRequest(`Missing required parameter: ${name}`);
+    return '';
+  }
+  if (typeof value !== 'string') badRequest(`Invalid parameter: ${name}`);
+  if (trim) value = value.trim();
+  if (required && !value) badRequest(`Missing required parameter: ${name}`);
+  if (value.length > max) badRequest(`Parameter too long: ${name}`);
+  if (pattern && !pattern.test(value)) badRequest(`Invalid parameter: ${name}`);
+  return value;
+}
+
+/* ---------------- 3. upstream HTTP client ---------------- */
 const YTM = 'https://music.youtube.com/youtubei/v1';
 const CONTEXT = {
   client: {
@@ -28,17 +122,68 @@ const HEADERS = {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
 };
 
-async function yt(endpoint, body = {}, query = '') {
-  const res = await fetch(`${YTM}/${endpoint}?prettyPrint=false${query}`, {
-    method: 'POST',
-    headers: HEADERS,
-    body: JSON.stringify({ context: CONTEXT, ...body }),
-  });
-  if (!res.ok) throw new Error(`YTM ${endpoint} -> ${res.status}`);
-  return res.json();
+/**
+ * fetch() with a hard timeout and uniform error mapping:
+ * timeout -> 504, network failure -> 502. HTTP error statuses are
+ * returned to the caller, which decides what they mean.
+ */
+async function fetchTimeout(url, opts = {}, ms = YTM_TIMEOUT_MS) {
+  try {
+    return await fetch(url, { ...opts, signal: AbortSignal.timeout(ms) });
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      throw new HttpError(504, 'Upstream request timed out');
+    }
+    throw new HttpError(502, 'Upstream request failed');
+  }
 }
 
-/* ---------------- deep helpers ---------------- */
+/* One InnerTube call. Non-2xx or non-JSON upstream -> 502. */
+async function yt(endpoint, body = {}, timeoutMs = YTM_TIMEOUT_MS) {
+  const res = await fetchTimeout(
+    `${YTM}/${endpoint}?prettyPrint=false`,
+    {
+      method: 'POST',
+      headers: HEADERS,
+      body: JSON.stringify({ context: CONTEXT, ...body }),
+    },
+    timeoutMs
+  );
+  if (!res.ok) throw new HttpError(502, `YouTube Music request failed (${res.status})`);
+  try {
+    return await res.json();
+  } catch {
+    throw new HttpError(502, 'YouTube Music returned an invalid response');
+  }
+}
+
+/* ---------------- 4. response cache ----------------
+   In-memory, per-process (on Vercel: per warm function instance).
+   Only successful results are cached — a failure is retried on the
+   next request. Concurrent callers share one in-flight fetch. */
+const cache = new Map(); // key -> { v, t }
+const inFlight = new Map(); // key -> Promise
+
+async function cached(key, ttlMs, fn) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.t < ttlMs) return hit.v;
+  if (inFlight.has(key)) return inFlight.get(key);
+  const pending = (async () => {
+    const v = await fn();
+    cache.set(key, { v, t: Date.now() });
+    return v;
+  })();
+  inFlight.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+/* ---------------- 5. InnerTube response parsers ---------------- */
+
+// Deep-search helpers for the deeply nested InnerTube JSON.
 function findAll(obj, key, out = []) {
   if (!obj || typeof obj !== 'object') return out;
   if (Array.isArray(obj)) {
@@ -62,17 +207,36 @@ function normalizeDuration(s) {
   return t;
 }
 
+/* Strip "(Official Video)"-style suffixes for display. */
+function displayTitle(t) {
+  const raw = String(t || '').trim();
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\s*[\(\[]\s*official\s*(hd\s*)?(4k\s*)?(music\s*)?(lyric(s)?\s*)?(audio|video|visualizer|mv)[^\)\]]*[\)\]]/gi, '')
+    .replace(/\s*[\(\[]\s*(official\s*)?(hd\s*)?(music\s*)?(lyric(s)?\s*)?(audio|video|visualizer|mv)[^\)\]]*[\)\]]/gi, '')
+    .replace(/\s*[\(\[]\s*(official\s*)?(4k|hd|hq|8d(?:\s*audio)?|1080p|720p)\s*[\)\]]/gi, '')
+    .replace(/\s*-\s*(official|lyric(s)?|audio|video|visualizer|topic).*$/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || raw;
+}
+
 function runsInfo(o) {
   // extract artists/albums with browseIds from runs
   const out = [];
   if (!o || !o.runs) return out;
   for (const r of o.runs) {
     const be = r.navigationEndpoint && r.navigationEndpoint.browseEndpoint;
-    if (be) out.push({ name: r.text, browseId: be.browseId });
+    if (be && be.browseId) out.push({ name: r.text, browseId: be.browseId });
   }
   return out;
 }
 
+function upscale(url) {
+  if (!url) return url;
+  if (url.includes('googleusercontent.com')) return url.replace(/=w\d+-h\d+.*$/, '=w544-h544-l90-rj');
+  return url;
+}
 function thumbs(o) {
   const t = findAll(o, 'thumbnails')
     .flat()
@@ -80,11 +244,6 @@ function thumbs(o) {
   if (!t.length) return null;
   const best = t.reduce((a, b) => ((b.width || 0) >= (a.width || 0) ? b : a));
   return upscale(best.url);
-}
-function upscale(url) {
-  if (!url) return url;
-  if (url.includes('googleusercontent.com')) return url.replace(/=w\d+-h\d+.*$/, '=w544-h544-l90-rj');
-  return url;
 }
 
 function endpointInfo(nav) {
@@ -94,7 +253,7 @@ function endpointInfo(nav) {
   const wpe = nav.watchPlaylistEndpoint;
   if (we) return { videoId: we.videoId, playlistId: we.playlistId };
   if (wpe) return { playlistId: wpe.playlistId, watchPlaylist: true };
-  if (be) {
+  if (be && be.browseId) {
     const id = be.browseId;
     let type = 'browse';
     if (id.startsWith('MPRE')) type = 'album';
@@ -105,7 +264,7 @@ function endpointInfo(nav) {
   return {};
 }
 
-/* ---------------- item parsers ---------------- */
+/* --- item parsers: InnerTube renderers -> the flat item shape app.js uses --- */
 function parseTwoRow(r) {
   const nav = r.navigationEndpoint || {};
   let info = endpointInfo(nav);
@@ -208,11 +367,10 @@ function parseSections(contents) {
   return sections;
 }
 
-/* ---------------- continuation helpers ----------------
-   Works with both the modern InnerTube format (continuationItemRenderer ->
-   continuationEndpoint.continuationCommand.token, response carries an
-   appendContinuationItemsAction/continuationItems) and the legacy
-   nextContinuationData / sectionListContinuation format. */
+/* Continuation helpers. Works with both the modern InnerTube format
+   (continuationItemRenderer -> continuationEndpoint.continuationCommand.token,
+   response carries an appendContinuationItemsAction/continuationItems) and
+   the legacy nextContinuationData / sectionListContinuation format. */
 function continuationCommandToken(item) {
   return item
     && item.continuationEndpoint
@@ -252,104 +410,57 @@ function continuationContents(d) {
   return [];
 }
 
-/* ---------------- routes ---------------- */
-const cache = new Map();
-function cached(key, ttlMs, fn) {
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.t < ttlMs) return Promise.resolve(hit.v);
-  return fn().then((v) => {
-    cache.set(key, { v, t: Date.now() });
-    return v;
+/* ---------------- 6. routes ---------------- */
+
+/* --- catalog: home / charts / moods / search / suggest --- */
+
+app.get('/api/home', route(async (req, res) => {
+  const data = await cached('home_ID', HOME_TTL_MS, async () => {
+    const d = await yt('browse', { browseId: 'FEmusic_home' });
+    let sections = [];
+    const sl = findFirst(d, 'sectionListRenderer');
+    if (sl) sections = parseSections(sl.contents);
+    // Fetch a few continuations for more shelves. The token must be sent
+    // in the POST body (`{ continuation: <token> }`), not the query string.
+    let token = continuationToken(d) ||
+      (sl && sl.continuations && sl.continuations[0] && sl.continuations[0].nextContinuationData
+        && sl.continuations[0].nextContinuationData.continuation);
+    let n = 0;
+    while (token && n < 3) {
+      const d2 = await yt('browse', { continuation: token });
+      const added = continuationContents(d2);
+      if (!added.length) break;
+      sections = sections.concat(parseSections(added));
+      token = continuationToken(d2);
+      n++;
+    }
+    return { sections };
   });
-}
+  res.json(data);
+}));
 
-app.get('/api/home', async (req, res) => {
-  try {
-    const data = await cached('home_ID', 10 * 60 * 1000, async () => {
-      let d = await yt('browse', { browseId: 'FEmusic_home' });
-      let sections = [];
-      let sl = findFirst(d, 'sectionListRenderer');
-      if (sl) sections = parseSections(sl.contents);
-      // fetch a few continuations for more shelves.
-      // The token must be sent in the POST body (`{ continuation: <token> }`),
-      // not the query string. Support both the modern InnerTube format
-      // (continuationItemRenderer -> continuationEndpoint.continuationCommand.token
-      // with an appendContinuationItemsAction response) and the legacy
-      // nextContinuationData / sectionListContinuation format.
-      let token = continuationToken(d) ||
-        (sl && sl.continuations && sl.continuations[0] && sl.continuations[0].nextContinuationData
-          && sl.continuations[0].nextContinuationData.continuation);
-      let n = 0;
-      while (token && n < 3) {
-        const d2 = await yt('browse', { continuation: token });
-        const added = continuationContents(d2);
-        if (!added.length) break;
-        sections = sections.concat(parseSections(added));
-        token = continuationToken(d2);
-        n++;
-      }
-      return { sections };
-    });
-    res.json(data);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
+app.get('/api/charts', route(async (req, res) => {
+  const data = await cached('charts', CHARTS_TTL_MS, async () => {
+    const d = await yt('browse', { browseId: 'FEmusic_charts' });
+    const sl = findFirst(d, 'sectionListRenderer');
+    return { sections: sl ? parseSections(sl.contents) : [] };
+  });
+  res.json(data);
+}));
 
-app.get('/api/charts', async (req, res) => {
-  try {
-    const data = await cached('charts', 30 * 60 * 1000, async () => {
-      const d = await yt('browse', { browseId: 'FEmusic_charts' });
-      const sl = findFirst(d, 'sectionListRenderer');
-      return { sections: sl ? parseSections(sl.contents) : [] };
-    });
-    res.json(data);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-/* SponsorBlock segments (skip non-music parts) */
-app.get('/api/sponsorblock', async (req, res) => {
-  try {
-    const vid = String(req.query.videoId || '');
-    const cats = encodeURIComponent(JSON.stringify(['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'music_offtopic']));
-    const r = await fetch(`https://sponsor.ajay.app/api/skipSegments?videoID=${encodeURIComponent(vid)}&categories=${cats}`);
-    if (r.status === 404) return res.json({ segments: [] });
-    if (!r.ok) return res.json({ segments: [] });
-    const arr = await r.json();
-    const segments = (Array.isArray(arr) ? arr : [])
-      // skip-type only, and only community-trusted segments (SponsorBlock
-      // recommends ignoring segments with negative votes unless locked)
-      .filter((s) => s && s.actionType === 'skip' && Array.isArray(s.segment))
-      .filter((s) => s.locked === 1 || s.locked === true || typeof s.votes !== 'number' || s.votes >= 0)
-      .map((s) => ({ category: s.category, start: Number(s.segment[0]), end: Number(s.segment[1]) }))
-      // valid, sane ranges only
-      .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && s.start >= 0)
-      .sort((a, b) => a.start - b.start);
-    res.json({ segments });
-  } catch {
-    res.json({ segments: [] });
-  }
-});
-
-app.get('/api/moods', async (req, res) => {
-  try {
-    const data = await cached('moods', 60 * 60 * 1000, async () => {
-      const d = await yt('browse', { browseId: 'FEmusic_moods_and_genres' });
-      const cats = findAll(d, 'musicNavigationButtonRenderer').map((b) => ({
-        title: text(b.buttonText),
-        color: b.solid ? '#' + (b.solid.leftStripeColor >>> 0).toString(16).padStart(8, '0').slice(2) : null,
-        browseId: b.clickCommand && b.clickCommand.browseEndpoint && b.clickCommand.browseEndpoint.browseId,
-        params: b.clickCommand && b.clickCommand.browseEndpoint && b.clickCommand.browseEndpoint.params,
-      }));
-      return { categories: cats.filter((c) => c.browseId) };
-    });
-    res.json(data);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
+app.get('/api/moods', route(async (req, res) => {
+  const data = await cached('moods', MOODS_TTL_MS, async () => {
+    const d = await yt('browse', { browseId: 'FEmusic_moods_and_genres' });
+    const cats = findAll(d, 'musicNavigationButtonRenderer').map((b) => ({
+      title: text(b.buttonText),
+      color: b.solid ? '#' + (b.solid.leftStripeColor >>> 0).toString(16).padStart(8, '0').slice(2) : null,
+      browseId: b.clickCommand && b.clickCommand.browseEndpoint && b.clickCommand.browseEndpoint.browseId,
+      params: b.clickCommand && b.clickCommand.browseEndpoint && b.clickCommand.browseEndpoint.params,
+    }));
+    return { categories: cats.filter((c) => c.browseId) };
+  });
+  res.json(data);
+}));
 
 const SEARCH_PARAMS = {
   songs: 'EgWKAQIIAWoMEA4QChADEAQQCRAF',
@@ -359,218 +470,280 @@ const SEARCH_PARAMS = {
   playlists: 'EgeKAQQoAEABagwQDhAKEAMQBBAJEAU=',
 };
 
-app.get('/api/search', async (req, res) => {
-  try {
-    const q = String(req.query.q || '').trim();
-    if (!q) return res.json({ sections: [] });
-    const filter = req.query.filter;
-    const body = { query: q };
-    if (filter && SEARCH_PARAMS[filter]) body.params = SEARCH_PARAMS[filter];
-    const d = await yt('search', body);
-    const sections = [];
-    const shelves = findAll(d, 'musicShelfRenderer');
-    for (const shelf of shelves) {
-      const items = (shelf.contents || [])
-        .map((c) => (c.musicResponsiveListItemRenderer ? parseListItem(c.musicResponsiveListItemRenderer) : null))
-        .filter((x) => x && x.title);
-      if (items.length) sections.push({ title: text(shelf.title), items });
-    }
-    // Newer general-search layout: flat itemSectionRenderers, one item each
-    if (!sections.length) {
-      const flat = [];
-      const seen = new Set();
-      for (const sec of findAll(d, 'itemSectionRenderer')) {
-        for (const c of sec.contents || []) {
-          if (!c.musicResponsiveListItemRenderer) continue;
-          const it = parseListItem(c.musicResponsiveListItemRenderer);
-          const key = it.videoId || it.browseId || it.title;
-          if (it.title && !seen.has(key)) { seen.add(key); flat.push(it); }
-        }
+app.get('/api/search', route(async (req, res) => {
+  const q = queryString(req, 'q', { required: true, max: 200, trim: true });
+  const filter = queryString(req, 'filter', { max: 20 });
+  if (filter && filter !== 'all' && !SEARCH_PARAMS[filter]) {
+    badRequest('Invalid parameter: filter');
+  }
+  const body = { query: q };
+  if (filter && SEARCH_PARAMS[filter]) body.params = SEARCH_PARAMS[filter];
+  const d = await yt('search', body);
+  const sections = [];
+  const shelves = findAll(d, 'musicShelfRenderer');
+  for (const shelf of shelves) {
+    const items = (shelf.contents || [])
+      .map((c) => (c.musicResponsiveListItemRenderer ? parseListItem(c.musicResponsiveListItemRenderer) : null))
+      .filter((x) => x && x.title);
+    if (items.length) sections.push({ title: text(shelf.title), items });
+  }
+  // Newer general-search layout: flat itemSectionRenderers, one item each
+  if (!sections.length) {
+    const flat = [];
+    const seen = new Set();
+    for (const sec of findAll(d, 'itemSectionRenderer')) {
+      for (const c of sec.contents || []) {
+        if (!c.musicResponsiveListItemRenderer) continue;
+        const it = parseListItem(c.musicResponsiveListItemRenderer);
+        const key = it.videoId || it.browseId || it.title;
+        if (it.title && !seen.has(key)) { seen.add(key); flat.push(it); }
       }
-      if (flat.length) sections.push({ title: 'Results', items: flat });
     }
-    const top = findFirst(d, 'musicCardShelfRenderer');
-    if (top) {
-      const info = endpointInfo(findFirst(top.title || {}, 'navigationEndpoint') || (top.title.runs && top.title.runs[0].navigationEndpoint));
-      sections.unshift({
-        title: 'Top result',
-        items: [
-          {
-            type: info.videoId ? 'song' : info.browseType || 'song',
-            title: text(top.title),
-            subtitle: text(top.subtitle),
-            thumbnail: thumbs(top.thumbnail),
-            ...info,
-          },
-        ],
-      });
-    }
-    res.json({ sections });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+    if (flat.length) sections.push({ title: 'Results', items: flat });
   }
-});
+  const top = findFirst(d, 'musicCardShelfRenderer');
+  if (top) {
+    const info = endpointInfo(findFirst(top.title || {}, 'navigationEndpoint') || (top.title.runs && top.title.runs[0].navigationEndpoint));
+    sections.unshift({
+      title: 'Top result',
+      items: [
+        {
+          type: info.videoId ? 'song' : info.browseType || 'song',
+          title: text(top.title),
+          subtitle: text(top.subtitle),
+          thumbnail: thumbs(top.thumbnail),
+          ...info,
+        },
+      ],
+    });
+  }
+  res.json({ sections });
+}));
 
-app.get('/api/suggest', async (req, res) => {
-  try {
-    const d = await yt('music/get_search_suggestions', { input: req.query.q || '' });
-    const sugg = findAll(d, 'searchSuggestionRenderer').map((s) => text(s.suggestion));
-    res.json({ suggestions: sugg });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
+app.get('/api/suggest', route(async (req, res) => {
+  const q = queryString(req, 'q', { required: true, max: 200, trim: true });
+  const d = await yt('music/get_search_suggestions', { input: q });
+  const sugg = findAll(d, 'searchSuggestionRenderer').map((s) => text(s.suggestion));
+  res.json({ suggestions: sugg });
+}));
 
-/* queue / radio for a song */
-app.get('/api/next', async (req, res) => {
-  try {
-    const body = { isAudioOnly: true, tunerSettingValue: 'AUTOMIX_SETTING_NORMAL' };
-    if (req.query.videoId) {
-      body.videoId = req.query.videoId;
-      body.playlistId = req.query.playlistId || `RDAMVM${req.query.videoId}`;
-      body.watchEndpointMusicSupportedConfigs = {
-        watchEndpointMusicConfig: { musicVideoType: 'MUSIC_VIDEO_TYPE_ATV' },
-      };
-    } else if (req.query.playlistId) {
-      body.playlistId = req.query.playlistId;
-    }
-    if (req.query.params) body.params = req.query.params;
-    const d = await yt('next', body);
-    const panels = findAll(d, 'playlistPanelVideoRenderer');
-    const queue = panels.map((p) => ({
-      videoId: p.videoId,
-      title: displayTitle(text(p.title)),
-      artist: text(p.shortBylineText || p.longBylineText),
-      artists: runsInfo(p.longBylineText),
-      duration: text(p.lengthText),
-      thumbnail: thumbs(p.thumbnail),
-      selected: !!p.selected,
-    }));
-    // lyrics + related browse ids from tabs
-    let lyricsBrowseId = null;
-    let relatedBrowseId = null;
-    for (const tab of findAll(d, 'tabRenderer')) {
-      const id = tab.endpoint && tab.endpoint.browseEndpoint && tab.endpoint.browseEndpoint.browseId;
-      if (!id) continue;
-      if (id.startsWith('MPLYt')) lyricsBrowseId = id;
-      if (id.startsWith('MPTRt')) relatedBrowseId = id;
-    }
-    res.json({ queue, lyricsBrowseId, relatedBrowseId });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
+/* --- playback: queue/radio, related, browse pages, SponsorBlock --- */
 
-app.get('/api/related', async (req, res) => {
-  try {
-    const d = await yt('browse', { browseId: req.query.browseId });
-    const sl = findFirst(d, 'sectionListRenderer');
-    let sections = sl ? parseSections(sl.contents) : [];
-    // some related pages use grids instead of carousels/shelves
-    for (const g of findAll(d, 'gridRenderer')) {
-      const items = (g.items || [])
-        .map((c) => {
-          if (c.musicTwoRowItemRenderer) return parseTwoRow(c.musicTwoRowItemRenderer);
-          if (c.musicResponsiveListItemRenderer) return parseListItem(c.musicResponsiveListItemRenderer);
-          return null;
-        })
-        .filter((x) => x && x.title);
-      if (items.length) sections.push({ title: text(findFirst(g.header || {}, 'title') || {}), items });
-    }
-    // dedupe empty-title dupes & drop empty sections
-    sections = sections.filter((x) => x.items && x.items.length);
-    res.json({ sections });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+/* queue / radio for a song (videoId) or a playlist (playlistId) */
+app.get('/api/next', route(async (req, res) => {
+  const videoId = queryString(req, 'videoId', { max: 20, pattern: VIDEO_ID_RE });
+  const playlistId = queryString(req, 'playlistId', { max: 128, pattern: ID_RE });
+  const params = queryString(req, 'params', { max: 1024, pattern: PARAMS_RE });
+  if (!videoId && !playlistId) badRequest('Missing required parameter: videoId or playlistId');
+
+  const body = { isAudioOnly: true, tunerSettingValue: 'AUTOMIX_SETTING_NORMAL' };
+  if (videoId) {
+    body.videoId = videoId;
+    body.playlistId = playlistId || `RDAMVM${videoId}`;
+    body.watchEndpointMusicSupportedConfigs = {
+      watchEndpointMusicConfig: { musicVideoType: 'MUSIC_VIDEO_TYPE_ATV' },
+    };
+  } else {
+    body.playlistId = playlistId;
   }
-});
+  if (params) body.params = params;
+  const d = await yt('next', body);
+  const panels = findAll(d, 'playlistPanelVideoRenderer');
+  const queue = panels.map((p) => ({
+    videoId: p.videoId,
+    title: displayTitle(text(p.title)),
+    artist: text(p.shortBylineText || p.longBylineText),
+    artists: runsInfo(p.longBylineText),
+    duration: text(p.lengthText),
+    thumbnail: thumbs(p.thumbnail),
+    selected: !!p.selected,
+  }));
+  // lyrics + related browse ids from tabs
+  let lyricsBrowseId = null;
+  let relatedBrowseId = null;
+  for (const tab of findAll(d, 'tabRenderer')) {
+    const id = tab.endpoint && tab.endpoint.browseEndpoint && tab.endpoint.browseEndpoint.browseId;
+    if (!id) continue;
+    if (id.startsWith('MPLYt')) lyricsBrowseId = id;
+    if (id.startsWith('MPTRt')) relatedBrowseId = id;
+  }
+  res.json({ queue, lyricsBrowseId, relatedBrowseId });
+}));
+
+app.get('/api/related', route(async (req, res) => {
+  const browseId = queryString(req, 'browseId', { required: true, max: 128, pattern: ID_RE });
+  const d = await yt('browse', { browseId });
+  const sl = findFirst(d, 'sectionListRenderer');
+  let sections = sl ? parseSections(sl.contents) : [];
+  // some related pages use grids instead of carousels/shelves
+  for (const g of findAll(d, 'gridRenderer')) {
+    const items = (g.items || [])
+      .map((c) => {
+        if (c.musicTwoRowItemRenderer) return parseTwoRow(c.musicTwoRowItemRenderer);
+        if (c.musicResponsiveListItemRenderer) return parseListItem(c.musicResponsiveListItemRenderer);
+        return null;
+      })
+      .filter((x) => x && x.title);
+    if (items.length) sections.push({ title: text(findFirst(g.header || {}, 'title') || {}), items });
+  }
+  // drop empty sections
+  sections = sections.filter((x) => x.items && x.items.length);
+  res.json({ sections });
+}));
 
 /* album / playlist / artist / mood pages */
 async function browsePage(rawId, params) {
-  let id = rawId || '';
+  let id = rawId;
   if (/^(PL|RDCLAK|VLPL|OLAK)/.test(id) && !id.startsWith('VL')) id = 'VL' + id;
   const body = { browseId: id };
   if (params) body.params = params;
   const d = await yt('browse', body);
 
-    // header
-    let header = null;
-    const hResp =
-      findFirst(d, 'musicResponsiveHeaderRenderer') ||
-      findFirst(d, 'musicDetailHeaderRenderer') ||
-      findFirst(d, 'musicImmersiveHeaderRenderer') ||
-      findFirst(d, 'musicVisualHeaderRenderer') ||
-      findFirst(d, 'musicEditablePlaylistDetailHeaderRenderer');
-    if (hResp) {
-      header = {
-        title: text(hResp.title),
-        subtitle: [text(hResp.subtitle), text(hResp.secondSubtitle)].filter(Boolean).join(' • '),
-        description: text(hResp.description) || text(findFirst(hResp, 'description') || {}),
-        thumbnail: thumbs(hResp.thumbnail || hResp.foregroundThumbnail || {}),
-        artists: runsInfo(hResp.subtitle).concat(runsInfo(hResp.straplineTextOne)),
-        strapline: text(hResp.straplineTextOne),
-      };
-      if (!header.thumbnail) header.thumbnail = thumbs(hResp);
+  // header
+  let header = null;
+  const hResp =
+    findFirst(d, 'musicResponsiveHeaderRenderer') ||
+    findFirst(d, 'musicDetailHeaderRenderer') ||
+    findFirst(d, 'musicImmersiveHeaderRenderer') ||
+    findFirst(d, 'musicVisualHeaderRenderer') ||
+    findFirst(d, 'musicEditablePlaylistDetailHeaderRenderer');
+  if (hResp) {
+    header = {
+      title: text(hResp.title),
+      subtitle: [text(hResp.subtitle), text(hResp.secondSubtitle)].filter(Boolean).join(' • '),
+      description: text(hResp.description) || text(findFirst(hResp, 'description') || {}),
+      thumbnail: thumbs(hResp.thumbnail || hResp.foregroundThumbnail || {}),
+      artists: runsInfo(hResp.subtitle).concat(runsInfo(hResp.straplineTextOne)),
+      strapline: text(hResp.straplineTextOne),
+    };
+    if (!header.thumbnail) header.thumbnail = thumbs(hResp);
+  }
+
+  // shuffle/radio playlist ids
+  let playlistId = null;
+  const wpe = findFirst(d, 'watchPlaylistEndpoint');
+  if (wpe) playlistId = wpe.playlistId;
+
+  // track list (musicShelfRenderer or playlistShelfRenderer contents)
+  let tracks = [];
+  const shelves = findAll(d, 'musicShelfRenderer').concat(findAll(d, 'musicPlaylistShelfRenderer'));
+  for (const shelf of shelves) {
+    const items = (shelf.contents || [])
+      .map((c) => (c.musicResponsiveListItemRenderer ? parseListItem(c.musicResponsiveListItemRenderer) : null))
+      .filter((x) => x && x.title);
+    if (items.length && items.filter((i) => i.videoId).length >= items.length / 2 && !tracks.length) {
+      tracks = items;
     }
+  }
 
-    // shuffle/radio playlist ids
-    let playlistId = null;
-    const wpe = findFirst(d, 'watchPlaylistEndpoint');
-    if (wpe) playlistId = wpe.playlistId;
+  // other sections (carousels: related albums, artist albums etc.)
+  let sections = [];
+  const sl = findFirst(d, 'sectionListRenderer');
+  if (sl) sections = parseSections(sl.contents).filter((s) => !s.list || !tracks.length);
+  // for artist pages the first musicShelf (songs) is in sections too; dedupe
+  if (tracks.length) sections = sections.filter((s) => !(s.list && s.items[0] && s.items[0].videoId === tracks[0].videoId));
 
-    // track list (musicShelfRenderer or playlistShelfRenderer contents)
-    let tracks = [];
-    const shelves = findAll(d, 'musicShelfRenderer').concat(findAll(d, 'musicPlaylistShelfRenderer'));
-    for (const shelf of shelves) {
-      const items = (shelf.contents || [])
-        .map((c) => (c.musicResponsiveListItemRenderer ? parseListItem(c.musicResponsiveListItemRenderer) : null))
-        .filter((x) => x && x.title);
-      if (items.length && items.filter((i) => i.videoId).length >= items.length / 2 && !tracks.length) {
-        tracks = items;
-      }
+  // grid (mood/genre pages)
+  const grids = findAll(d, 'gridRenderer');
+  for (const g of grids) {
+    const items = (g.items || [])
+      .map((c) => (c.musicTwoRowItemRenderer ? parseTwoRow(c.musicTwoRowItemRenderer) : null))
+      .filter(Boolean);
+    if (items.length) sections.push({ title: text(findFirst(g.header || {}, 'title') || {}), items });
+  }
+
+  // fallback thumbnail from first track
+  if (header && !header.thumbnail && tracks[0]) header.thumbnail = tracks[0].thumbnail;
+  // album pages often omit per-track artist; copy from header
+  if (header && tracks.length) {
+    const ha = (header.artists && header.artists[0]) || (header.strapline ? { name: header.strapline } : null);
+    if (ha && ha.name) {
+      tracks = tracks.map((t) => {
+        if (t.artist || (t.artists && t.artists.length)) return t;
+        return { ...t, artist: ha.name, artists: t.artists && t.artists.length ? t.artists : [ha], artistBrowseId: ha.browseId || t.artistBrowseId };
+      });
     }
-
-    // other sections (carousels: related albums, artist albums etc.)
-    let sections = [];
-    const sl = findFirst(d, 'sectionListRenderer');
-    if (sl) sections = parseSections(sl.contents).filter((s) => !s.list || !tracks.length);
-    // for artist pages the first musicShelf (songs) is in sections too; dedupe
-    if (tracks.length) sections = sections.filter((s) => !(s.list && s.items[0] && s.items[0].videoId === tracks[0].videoId));
-
-    // grid (mood/genre pages)
-    const grids = findAll(d, 'gridRenderer');
-    for (const g of grids) {
-      const items = (g.items || [])
-        .map((c) => (c.musicTwoRowItemRenderer ? parseTwoRow(c.musicTwoRowItemRenderer) : null))
-        .filter(Boolean);
-      if (items.length) sections.push({ title: text(findFirst(g.header || {}, 'title') || {}), items });
-    }
-
-    // fallback thumbnail from first track
-    if (header && !header.thumbnail && tracks[0]) header.thumbnail = tracks[0].thumbnail;
-    // album pages often omit per-track artist; copy from header
-    if (header && tracks.length) {
-      const ha = (header.artists && header.artists[0]) || (header.strapline ? { name: header.strapline } : null);
-      if (ha && ha.name) {
-        tracks = tracks.map((t) => {
-          if (t.artist || (t.artists && t.artists.length)) return t;
-          return { ...t, artist: ha.name, artists: t.artists && t.artists.length ? t.artists : [ha], artistBrowseId: ha.browseId || t.artistBrowseId };
-        });
-      }
-    }
+  }
 
   return { header, tracks, sections, playlistId };
 }
 
-app.get('/api/browse', async (req, res) => {
-  try {
-    res.json(await browsePage(req.query.id, req.query.params));
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
+app.get('/api/browse', route(async (req, res) => {
+  const id = queryString(req, 'id', { required: true, max: 128, pattern: ID_RE });
+  const params = queryString(req, 'params', { max: 1024, pattern: PARAMS_RE });
+  res.json(await browsePage(id, params));
+}));
 
-/* ---------------- music download via third-party converter (loader.to) ----------------
+/* SponsorBlock segments (skip non-music parts). A 404 from SponsorBlock
+   simply means "no segments for this video" and stays a 200. */
+app.get('/api/sponsorblock', route(async (req, res) => {
+  const videoId = queryString(req, 'videoId', { required: true, max: 20, pattern: VIDEO_ID_RE });
+  const cats = encodeURIComponent(JSON.stringify(['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'music_offtopic']));
+  const r = await fetchTimeout(
+    `https://sponsor.ajay.app/api/skipSegments?videoID=${encodeURIComponent(videoId)}&categories=${cats}`,
+    {},
+    SPONSORBLOCK_TIMEOUT_MS
+  );
+  if (r.status === 404) return res.json({ segments: [] });
+  if (!r.ok) throw new HttpError(502, `SponsorBlock request failed (${r.status})`);
+  let arr;
+  try {
+    arr = await r.json();
+  } catch {
+    throw new HttpError(502, 'SponsorBlock returned an invalid response');
+  }
+  const segments = (Array.isArray(arr) ? arr : [])
+    // skip-type only, and only community-trusted segments (SponsorBlock
+    // recommends ignoring segments with negative votes unless locked)
+    .filter((s) => s && s.actionType === 'skip' && Array.isArray(s.segment))
+    .filter((s) => s.locked === 1 || s.locked === true || typeof s.votes !== 'number' || s.votes >= 0)
+    .map((s) => ({ category: s.category, start: Number(s.segment[0]), end: Number(s.segment[1]) }))
+    // valid, sane ranges only
+    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && s.start >= 0)
+    .sort((a, b) => a.start - b.start);
+  res.json({ segments });
+}));
+
+/* --- resolve a pasted YouTube / YouTube Music link into an app route --- */
+const RESOLVE_HOSTS = new Set([
+  'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be',
+]);
+
+app.get('/api/resolve', route(async (req, res) => {
+  const raw = queryString(req, 'url', { required: true, max: 2048, trim: true });
+  let u;
+  try {
+    u = new URL(raw.includes('://') ? raw : 'https://' + raw);
+  } catch {
+    badRequest('Invalid URL');
+  }
+  if (!RESOLVE_HOSTS.has(u.hostname)) {
+    badRequest('Could not recognize this link. Paste a YouTube Music playlist/album/song link.');
+  }
+  const list = u.searchParams.get('list');
+  const v = u.searchParams.get('v');
+  const m = u.pathname.match(/\/(playlist|channel|browse|watch)\/?([^/]*)?/);
+  if (list && !v) {
+    if (!ID_RE.test(list)) badRequest('Invalid playlist id in link');
+    return res.json({ kind: 'playlist', id: list });
+  }
+  if (v) {
+    if (!VIDEO_ID_RE.test(v)) badRequest('Invalid video id in link');
+    if (list && !ID_RE.test(list)) badRequest('Invalid playlist id in link');
+    return res.json({ kind: 'song', videoId: v, playlistId: list || null });
+  }
+  if (m && m[1] === 'channel' && m[2]) {
+    if (!ID_RE.test(m[2])) badRequest('Invalid channel id in link');
+    return res.json({ kind: 'artist', id: m[2] });
+  }
+  if (m && m[1] === 'browse' && m[2]) {
+    if (!ID_RE.test(m[2])) badRequest('Invalid browse id in link');
+    return res.json({ kind: m[2].startsWith('MPRE') ? 'album' : 'playlist', id: m[2] });
+  }
+  badRequest('Could not recognize this link. Paste a YouTube Music playlist/album/song link.');
+}));
+
+/* --- music download via third-party converter (loader.to) ---
    Highest quality MP3 (320kbps). Our server orchestrates the conversion job:
    start -> poll progress -> hand the final direct file URL to the browser.
    The user never sees or visits the third-party site — the file just downloads. */
@@ -578,109 +751,85 @@ const LOADER_API = 'https://loader.to/ajax/download.php';
 const DL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 // loader.to now gates its download endpoint behind an API key. Supply one via
 // the LOADER_API_KEY env var (e.g. a Vercel environment variable) — never commit
-// a key to the repo. Without it we still try the keyless endpoint, which may be
-// rejected by the service.
+// a key to the repo, and never log the request URL (it carries the key).
+// Without it we still try the keyless endpoint, which may be rejected.
 const LOADER_API_KEY = process.env.LOADER_API_KEY || '';
 
-/* start a conversion job: returns { jobId, progressUrl } */
-app.get('/api/download-start', async (req, res) => {
-  const videoId = String(req.query.videoId || '');
-  if (!/^[\w-]{6,20}$/.test(videoId)) return res.status(400).json({ error: 'bad id' });
-  try {
-    const target = encodeURIComponent('https://www.youtube.com/watch?v=' + videoId);
-    const u = `${LOADER_API}?format=mp3&url=${target}${LOADER_API_KEY ? `&apikey=${encodeURIComponent(LOADER_API_KEY)}` : ''}`;
-    const r = await fetch(u, { headers: { 'User-Agent': DL_UA, Referer: 'https://loader.to/' } });
-    if (!r.ok) {
-      // surface the upstream status so the client can tell "service down" apart
-      // from "this song refused"
-      return res.status(502).json({ error: `converter responded ${r.status}`, upstreamStatus: r.status });
-    }
-    let d;
-    try { d = await r.json(); }
-    catch { return res.status(502).json({ error: 'converter returned a non-JSON response (likely blocked or rate-limited)' }); }
-    if (!d.success || !d.id) {
-      const reason = d.text || d.message || d.error || 'converter refused this song';
-      return res.status(502).json({ error: String(reason) });
-    }
-    res.json({ jobId: d.id, progressUrl: d.progress_url, title: d.title || null });
-  } catch (e) {
-    res.status(502).json({ error: e.message });
+/* start a conversion job: returns { jobId, progressUrl, title } */
+app.get('/api/download-start', route(async (req, res) => {
+  const videoId = queryString(req, 'videoId', { required: true, max: 20, pattern: VIDEO_ID_RE });
+  const target = encodeURIComponent('https://www.youtube.com/watch?v=' + videoId);
+  const u = `${LOADER_API}?format=mp3&url=${target}${LOADER_API_KEY ? `&apikey=${encodeURIComponent(LOADER_API_KEY)}` : ''}`;
+  const r = await fetchTimeout(u, { headers: { 'User-Agent': DL_UA, Referer: 'https://loader.to/' } }, DOWNLOAD_TIMEOUT_MS);
+  if (!r.ok) {
+    // surface the upstream status so the client can tell "service down" apart
+    // from "this song refused"
+    return res.status(502).json({ error: `converter responded ${r.status}`, upstreamStatus: r.status });
   }
-});
-
-/* poll job progress: returns { progress (0-1000), done, url } */
-app.get('/api/download-progress', async (req, res) => {
-  const purl = String(req.query.progressUrl || '');
+  let d;
   try {
-    const pu = new URL(purl);
-    // Only poll over HTTPS and only on the converter's known domain family.
-    // loader.to rotates the progress host (e.g. p.savenow.to, *.oceansaver.in),
-    // so we allow-list the whole family rather than a single host — but keep it
-    // a strict allow-list to avoid turning this into an open SSRF proxy.
-    const PROGRESS_HOSTS = ['loader.to', 'savenow.to', 'affadaffa.com', 'oceansaver.in'];
-    const host = pu.hostname;
-    const okHost = pu.protocol === 'https:'
-      && PROGRESS_HOSTS.some((h) => host === h || host.endsWith('.' + h));
-    if (!okHost) {
-      return res.status(400).json({ error: 'bad progress url' });
-    }
-    const r = await fetch(purl, { headers: { 'User-Agent': DL_UA } });
-    if (!r.ok) throw new Error(`progress -> ${r.status}`);
-    const d = await r.json();
-    const progress = Number(d.progress) || 0;
-    const url = d.download_url || null;
-    const done = (d.success === 1 || d.success === true) && !!url;
-    // The converter reports completion at progress 1000. If it hits 1000 (or
-    // flags success/error) without a usable download_url, the job failed —
-    // tell the client so it can stop instead of polling until timeout.
-    const failed = !done && (progress >= 1000 || d.success === false || d.error || d.status === 'error');
-    res.json({
-      progress,
-      done,
-      failed: !!failed,
-      url,
-      text: d.text || d.message || d.error || '',
-    });
-  } catch (e) {
-    res.status(502).json({ error: e.message });
+    d = await r.json();
+  } catch {
+    throw new HttpError(502, 'converter returned a non-JSON response (likely blocked or rate-limited)');
   }
-});
+  if (!d || !d.success || !d.id || typeof d.progress_url !== 'string') {
+    const reason = (d && (d.text || d.message || d.error)) || 'converter refused this song';
+    throw new HttpError(502, String(reason).slice(0, 300));
+  }
+  res.json({ jobId: d.id, progressUrl: d.progress_url, title: d.title || null });
+}));
 
-/* resolve a YT Music / YouTube URL (playlist, album, artist, song) into an app route */
-app.get('/api/resolve', async (req, res) => {
+/* poll job progress: returns { progress (0-1000), done, failed, url, text } */
+app.get('/api/download-progress', route(async (req, res) => {
+  const purl = queryString(req, 'progressUrl', { required: true, max: 2048 });
+  let pu;
   try {
-    const raw = String(req.query.url || '').trim();
-    let u;
-    try { u = new URL(raw.includes('://') ? raw : 'https://' + raw); } catch { return res.status(400).json({ error: 'Invalid URL' }); }
-    const list = u.searchParams.get('list');
-    const v = u.searchParams.get('v');
-    const m = u.pathname.match(/\/(playlist|channel|browse|watch)\/?([^/]*)?/);
-    if (list && !v) return res.json({ kind: 'playlist', id: list });
-    if (v) return res.json({ kind: 'song', videoId: v, playlistId: list || null });
-    if (m && m[1] === 'channel' && m[2]) return res.json({ kind: 'artist', id: m[2] });
-    if (m && m[1] === 'browse' && m[2]) return res.json({ kind: m[2].startsWith('MPRE') ? 'album' : 'playlist', id: m[2] });
-    return res.status(400).json({ error: 'Could not recognize this link. Paste a YouTube Music playlist/album/song link.' });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+    pu = new URL(purl);
+  } catch {
+    badRequest('bad progress url');
   }
-});
+  // Only poll over HTTPS and only on the converter's known domain family.
+  // loader.to rotates the progress host (e.g. p.savenow.to, *.oceansaver.in),
+  // so we allow-list the whole family rather than a single host — but keep it
+  // a strict allow-list to avoid turning this into an open SSRF proxy.
+  const PROGRESS_HOSTS = ['loader.to', 'savenow.to', 'affadaffa.com', 'oceansaver.in'];
+  const host = pu.hostname;
+  const okHost = pu.protocol === 'https:'
+    && !pu.username && !pu.password
+    && PROGRESS_HOSTS.some((h) => host === h || host.endsWith('.' + h));
+  if (!okHost) badRequest('bad progress url');
 
-/* ---------------- lyrics: multi-strategy matcher ----------------
-   LRCLIB (synced) -> LRCLIB fuzzy -> YouTube Music (plain)
-   -> NetEase (synced/plain) -> lyrics.ovh (plain). */
+  const r = await fetchTimeout(purl, { headers: { 'User-Agent': DL_UA } }, DOWNLOAD_TIMEOUT_MS);
+  if (!r.ok) throw new HttpError(502, `converter progress request failed (${r.status})`);
+  let d;
+  try {
+    d = await r.json();
+  } catch {
+    throw new HttpError(502, 'converter returned a non-JSON progress response');
+  }
+  const progress = Math.min(1000, Math.max(0, Number(d.progress) || 0));
+  const url = typeof d.download_url === 'string' && d.download_url ? d.download_url : null;
+  const done = (d.success === 1 || d.success === true) && !!url;
+  // The converter reports completion at progress 1000. If it hits 1000 (or
+  // flags success/error) without a usable download_url, the job failed —
+  // tell the client so it can stop instead of polling until timeout.
+  const failed = !done && (progress >= 1000 || d.success === false || d.error || d.status === 'error');
+  res.json({
+    progress,
+    done,
+    failed: !!failed,
+    url,
+    text: d.text || d.message || d.error || '',
+  });
+}));
 
-function displayTitle(t) {
-  const raw = String(t || '').trim();
-  if (!raw) return '';
-  const cleaned = raw
-    .replace(/\s*[\(\[]\s*official\s*(hd\s*)?(4k\s*)?(music\s*)?(lyric(s)?\s*)?(audio|video|visualizer|mv)[^\)\]]*[\)\]]/gi, '')
-    .replace(/\s*[\(\[]\s*(official\s*)?(hd\s*)?(music\s*)?(lyric(s)?\s*)?(audio|video|visualizer|mv)[^\)\]]*[\)\]]/gi, '')
-    .replace(/\s*[\(\[]\s*(official\s*)?(4k|hd|hq|8d(?:\s*audio)?|1080p|720p)\s*[\)\]]/gi, '')
-    .replace(/\s*-\s*(official|lyric(s)?|audio|video|visualizer|topic).*$/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-  return cleaned || raw;
-}
+/* --- lyrics: multi-strategy matcher ---
+   YouTube Music (plain, exact video) + LRCLIB exact (synced preferred),
+   then fuzzy LRCLIB / NetEase / Textyl / lyrics.ovh in parallel.
+   Individual providers failing is normal (song not in that catalog),
+   so each helper returns null instead of throwing; the endpoint only
+   errors on bad input. "No lyrics anywhere" is a 200 with nulls. */
+
 function cleanTitle(t) {
   return String(t || '')
     .replace(/\((feat|ft|with|prod)[^)]*\)/gi, '')
@@ -711,18 +860,11 @@ function simScore(a, b) {
   for (const w of aw) if (bw.has(w)) hit++;
   return hit / Math.max(aw.size, bw.size);
 }
-async function fetchTimeout(url, opts = {}, ms = 4500) {
-  const ac = new AbortController();
-  const t = setTimeout(() => ac.abort(), ms);
-  try {
-    return await fetch(url, { ...opts, signal: ac.signal });
-  } finally { clearTimeout(t); }
-}
 
 async function lyricsOvh(title, artist) {
   if (!title || !artist) return null;
   try {
-    const r = await fetchTimeout(`https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`);
+    const r = await fetchTimeout(`https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`, {}, LYRICS_TIMEOUT_MS);
     if (!r.ok) return null;
     const j = await r.json();
     const lyr = String(j.lyrics || '').replace(/\r\n/g, '\n').trim();
@@ -736,7 +878,8 @@ async function neteaseLyrics(title, artist) {
     if (!q) return null;
     const r = await fetchTimeout(
       `https://music.163.com/api/search/get/web?s=${encodeURIComponent(q)}&type=1&limit=8`,
-      { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://music.163.com/' } }
+      { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://music.163.com/' } },
+      LYRICS_TIMEOUT_MS
     );
     if (!r.ok) return null;
     const j = await r.json();
@@ -749,8 +892,9 @@ async function neteaseLyrics(title, artist) {
     }
     if (!best || bestScore < 1.4) return null;
     const lr = await fetchTimeout(
-      `https://music.163.com/api/song/lyric?id=${best.id}&lv=1&kv=1&tv=-1`,
-      { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://music.163.com/' } }
+      `https://music.163.com/api/song/lyric?id=${encodeURIComponent(best.id)}&lv=1&kv=1&tv=-1`,
+      { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://music.163.com/' } },
+      LYRICS_TIMEOUT_MS
     );
     if (!lr.ok) return null;
     const L = await lr.json();
@@ -781,7 +925,8 @@ async function lrclibSearch(params) {
     const qs = new URLSearchParams(params).toString();
     const r = await fetchTimeout(`https://lrclib.net/api/search?${qs}`, { headers: { 'User-Agent': 'AzusaMusic/1.0' } }, 4000);
     if (!r.ok) return [];
-    return await r.json();
+    const j = await r.json();
+    return Array.isArray(j) ? j : [];
   } catch { return []; }
 }
 function pickBest(cands, title, artist, duration) {
@@ -810,7 +955,7 @@ async function textylLyrics(title, artist) {
   const q = `${artist || ''} ${title || ''}`.trim();
   if (!q) return null;
   try {
-    const r = await fetchTimeout(`https://api.textyl.co/api/lyrics?q=${encodeURIComponent(q)}`);
+    const r = await fetchTimeout(`https://api.textyl.co/api/lyrics?q=${encodeURIComponent(q)}`, {}, LYRICS_TIMEOUT_MS);
     if (!r.ok) return null;
     const arr = await r.json();
     if (!Array.isArray(arr) || arr.length < 4) return null;
@@ -836,124 +981,141 @@ function extractYtmLyrics(d) {
   return null;
 }
 
-app.get('/api/lyrics', async (req, res) => {
-  const { title = '', artist = '', duration = 0, browseId = '' } = req.query;
-  try {
-    const ct = cleanTitle(title);
-    const pa = primaryArtist(artist);
-    let tUse = ct || title;
-    let aUse = pa || artist;
-    const dash = String(tUse).match(/^(.{2,48}?)\s*[-–—]\s+(.+)$/);
-    if (dash && (!aUse || simScore(dash[1], aUse) >= 0.45)) {
-      aUse = aUse || dash[1];
-      tUse = dash[2];
+app.get('/api/lyrics', route(async (req, res) => {
+  const title = queryString(req, 'title', { required: true, max: 300, trim: true });
+  const artist = queryString(req, 'artist', { max: 300, trim: true });
+  const browseId = queryString(req, 'browseId', { max: 128, pattern: ID_RE });
+  const durationRaw = queryString(req, 'duration', { max: 20 });
+  let duration = 0;
+  if (durationRaw) {
+    duration = Number(durationRaw);
+    if (!Number.isFinite(duration) || duration < 0 || duration > 7200) {
+      badRequest('Invalid parameter: duration');
     }
+  }
 
-    let synced = null, plain = null, source = null;
+  const ct = cleanTitle(title);
+  const pa = primaryArtist(artist);
+  let tUse = ct || title;
+  let aUse = pa || artist;
+  const dash = String(tUse).match(/^(.{2,48}?)\s*[-–—]\s+(.+)$/);
+  if (dash && (!aUse || simScore(dash[1], aUse) >= 0.45)) {
+    aUse = aUse || dash[1];
+    tUse = dash[2];
+  }
 
-    // 1) YouTube Music lyrics for this exact video (plain, but correct)
-    if (browseId) {
-      try {
-        const body = {
-          context: { client: { ...CONTEXT.client, hl: 'id', gl: 'ID' } },
-          browseId,
-        };
-        const r = await fetchTimeout(`${YTM}/browse?prettyPrint=false`, {
-          method: 'POST',
-          headers: HEADERS,
-          body: JSON.stringify(body),
-        }, 4500);
-        if (r.ok) {
-          const d = await r.json();
-          const lyr = extractYtmLyrics(d);
-          if (lyr) { plain = lyr; source = 'YouTube Music'; }
-        }
-      } catch {}
-    }
+  let synced = null, plain = null, source = null;
 
-    // 2) LRCLIB exact (synced preferred) — parallel
-    const exactHits = await Promise.all([
-      lrclibGet(tUse, aUse, duration),
-      lrclibGet(tUse, aUse, 0),
-      title && title !== tUse ? lrclibGet(cleanTitle(title), pa, 0) : null,
+  // 1) YouTube Music lyrics for this exact video (plain, but correct)
+  if (browseId) {
+    try {
+      const d = await yt('browse', { browseId }, LYRICS_TIMEOUT_MS);
+      const lyr = extractYtmLyrics(d);
+      if (lyr) { plain = lyr; source = 'YouTube Music'; }
+    } catch { /* optional provider — fall through to the catalogs below */ }
+  }
+
+  // 2) LRCLIB exact (synced preferred) — parallel
+  const exactHits = await Promise.all([
+    lrclibGet(tUse, aUse, duration),
+    lrclibGet(tUse, aUse, 0),
+    title && title !== tUse ? lrclibGet(cleanTitle(title), pa, 0) : null,
+  ]);
+  for (const hit of exactHits) {
+    if (!hit) continue;
+    synced = synced || hit.syncedLyrics || null;
+    plain = plain || hit.plainLyrics || null;
+    source = synced ? 'LRCLIB' : (source || 'LRCLIB');
+    if (synced) break;
+  }
+
+  // 3) Fuzzy LRCLIB + other catalogs in parallel when still no synced
+  if (!synced) {
+    const [s1, s2, s3, ne, ovh, tx] = await Promise.all([
+      lrclibSearch({ track_name: tUse, artist_name: aUse }),
+      lrclibSearch({ q: `${tUse} ${aUse}`.trim() }),
+      lrclibSearch({ track_name: tUse }),
+      neteaseLyrics(tUse, aUse),
+      plain ? null : lyricsOvh(tUse, aUse),
+      textylLyrics(tUse, aUse),
     ]);
-    for (const hit of exactHits) {
-      if (!hit) continue;
-      synced = synced || hit.syncedLyrics || null;
-      plain = plain || hit.plainLyrics || null;
-      source = synced ? 'LRCLIB' : (source || 'LRCLIB');
-      if (synced) break;
+    const best = pickBest([].concat(s1 || [], s2 || [], s3 || []), tUse, aUse, duration);
+    if (best) {
+      synced = best.syncedLyrics || synced;
+      plain = plain || best.plainLyrics;
+      source = best.syncedLyrics ? 'LRCLIB' : (source || 'LRCLIB');
     }
-
-    // 3) Fuzzy LRCLIB + other catalogs in parallel when still no synced
-    if (!synced) {
-      const [s1, s2, s3, ne, ovh, tx] = await Promise.all([
-        lrclibSearch({ track_name: tUse, artist_name: aUse }),
-        lrclibSearch({ q: `${tUse} ${aUse}`.trim() }),
-        lrclibSearch({ track_name: tUse }),
-        neteaseLyrics(tUse, aUse),
-        plain ? null : lyricsOvh(tUse, aUse),
-        textylLyrics(tUse, aUse),
-      ]);
-      const best = pickBest([].concat(s1 || [], s2 || [], s3 || []), tUse, aUse, duration);
-      if (best) {
-        synced = best.syncedLyrics || synced;
-        plain = plain || best.plainLyrics;
-        source = best.syncedLyrics ? 'LRCLIB' : (source || 'LRCLIB');
-      }
-      if (!synced && ne && ne.synced) {
-        synced = ne.synced;
-        plain = plain || ne.plain;
-        source = 'NetEase';
-      } else if (!plain && ne && ne.plain) {
-        plain = ne.plain;
-        source = source || 'NetEase';
-      }
-      if (!synced && tx) {
-        synced = tx;
-        source = 'Textyl';
-      }
-      if (!synced && !plain && ovh) {
-        plain = ovh;
-        source = 'lyrics.ovh';
-      }
+    if (!synced && ne && ne.synced) {
+      synced = ne.synced;
+      plain = plain || ne.plain;
+      source = 'NetEase';
+    } else if (!plain && ne && ne.plain) {
+      plain = ne.plain;
+      source = source || 'NetEase';
     }
-
-    res.json({ synced: synced || null, plain: plain || null, source });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+    if (!synced && tx) {
+      synced = tx;
+      source = 'Textyl';
+    }
+    if (!synced && !plain && ovh) {
+      plain = ovh;
+      source = 'lyrics.ovh';
+    }
   }
-});
 
+  res.json({ synced: synced || null, plain: plain || null, source });
+}));
 
-/* album-art proxy so the PiP canvas is not CORS-tainted */
-app.get('/api/thumb', async (req, res) => {
+/* --- album-art proxy so the PiP canvas is not CORS-tainted ---
+   Strict host allow-list (exact host or subdomain of the image CDNs),
+   HTTPS only, image content-type only, capped size. */
+const THUMB_HOSTS = ['ytimg.com', 'ggpht.com', 'googleusercontent.com'];
+
+app.get('/api/thumb', route(async (req, res) => {
+  const raw = queryString(req, 'url', { required: true, max: 2048 });
+  let u;
   try {
-    const raw = String(req.query.url || '');
-    const u = new URL(raw);
-    const host = u.hostname;
-    const ok =
-      host.endsWith('ytimg.com') ||
-      host.endsWith('ggpht.com') ||
-      host.endsWith('googleusercontent.com');
-    if (!ok) return res.status(400).end();
-    const r = await fetch(raw, {
-      headers: { 'User-Agent': 'Mozilla/5.0 AzusaMusicThumb/1.0', Accept: 'image/*' },
-    });
-    if (!r.ok) return res.status(502).end();
-    res.setHeader('Content-Type', r.headers.get('content-type') || 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    // allow the canvas to read pixels (cover-colour extraction) without tainting
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.send(Buffer.from(await r.arrayBuffer()));
+    u = new URL(raw);
   } catch {
-    res.status(500).end();
+    badRequest('Invalid parameter: url');
   }
-});
+  const hostOk = THUMB_HOSTS.some((h) => u.hostname === h || u.hostname.endsWith('.' + h));
+  if (u.protocol !== 'https:' || u.username || u.password || !hostOk) {
+    badRequest('Invalid parameter: url');
+  }
+  const r = await fetchTimeout(raw, {
+    headers: { 'User-Agent': 'Mozilla/5.0 AzusaMusicThumb/1.0', Accept: 'image/*' },
+  }, THUMB_TIMEOUT_MS);
+  if (!r.ok) throw new HttpError(502, `Thumbnail request failed (${r.status})`);
+  const contentType = r.headers.get('content-type') || '';
+  if (!contentType.startsWith('image/')) throw new HttpError(502, 'Thumbnail upstream did not return an image');
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.length > THUMB_MAX_BYTES) throw new HttpError(502, 'Thumbnail too large');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  // allow the canvas to read pixels (cover-colour extraction) without tainting
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.send(buf);
+}));
 
-/* Unknown API paths are a real 404, not the SPA shell. */
+/* ---------------- 7. 404 / SPA fallback / export ---------------- */
+
+/* Unknown API paths are a real 404 JSON, not the SPA shell. */
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
+/* Malformed JSON bodies etc. also get the JSON error format. */
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON body' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body too large' });
+  }
+  return sendError(res, err);
+});
+
+/* Everything else is the SPA (client-side routing). */
 app.use((req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
 const PORT = process.env.PORT || 3000;
