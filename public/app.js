@@ -736,6 +736,12 @@ const Account = (() => {
 
   let authMode = 'in'; // 'in' | 'up'
   function bindAuthUI() {
+    if (navigator.userAgent.includes('AzusaApp')) {
+      // Di aplikasi Android: login Google saja.
+      const f = $('#auth-form'); if (f) f.style.display = 'none';
+      const d = document.querySelector('.auth-divider'); if (d) d.style.display = 'none';
+      const l = document.querySelector('.auth-links'); if (l) l.style.display = 'none';
+    }
     const form = $('#auth-form');
     if (!form || form.dataset.bound) return;
     form.dataset.bound = '1';

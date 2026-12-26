@@ -1,0 +1,11 @@
+<!doctype html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Masuk ke Azusa</title>
+<style>body{background:#0a0a0a;color:#fff;font-family:system-ui;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:24px}a{color:#1ed760}</style>
+</head><body><div><p>Mengembalikan ke aplikasi Azusa…</p>
+<p><a id="back" href="#">Ketuk di sini kalau tidak otomatis kembali</a></p></div>
+<script>
+var target = 'azusa://auth-callback' + location.search + location.hash;
+document.getElementById('back').href = target;
+location.replace(target);
+</script></body></html>
