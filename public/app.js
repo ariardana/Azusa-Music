@@ -148,7 +148,11 @@ const I18N_ID = {
   'New playlist': 'Playlist baru', 'Create playlist': 'Buat playlist', 'Rename playlist': 'Ganti nama playlist',
   'Delete playlist': 'Hapus playlist', 'Playlist name': 'Nama playlist', 'New playlist name…': 'Nama playlist baru…',
   'My playlist': 'Playlist saya', 'Find a playlist…': 'Cari playlist…', 'Find songs': 'Cari lagu',
-  'Import from YT Music': 'Impor dari YT Music', 'Import from YouTube Music': 'Impor dari YouTube Music',
+  'Import from link': 'Impor dari link', 'Import from YT Music': 'Impor dari link', 'Import from YouTube Music': 'Impor dari link',
+  'Paste a public YouTube Music, YouTube, or Spotify playlist/album link.': 'Tempel link playlist/album publik YouTube Music, YouTube, atau Spotify.',
+  'Link not recognized. Paste a public YouTube Music, YouTube, or Spotify playlist link.': 'Link tidak dikenal. Tempel link playlist publik YouTube Music, YouTube, atau Spotify.',
+  'Spotify playlist not found — it may be private.': 'Playlist Spotify tidak ditemukan — mungkin privat.',
+  'No songs could be matched in the Azusa catalog.': 'Tidak ada lagu yang ketemu di katalog Azusa.',
   'Backup library': 'Cadangkan library', 'Restore library': 'Pulihkan library',
   'Download backup': 'Unduh cadangan', 'Choose file': 'Pilih file',
   'Open queue': 'Buka antrean', 'Clear your queue': 'Kosongkan antrean',
@@ -246,7 +250,12 @@ const I18N_PATTERNS = [
   [/^Removed from "(.+)"$/, 'Dihapus dari "$1"'],
   [/^Created “(.+)”$/, 'Playlist “$1” dibuat'],
   [/^Imported "(.+)" \((\d+) songs\)$/, '"$1" diimpor ($2 lagu)'],
+  [/^Import failed: Link not recognized\..*$/, 'Impor gagal: Link tidak dikenal. Tempel link playlist publik YouTube Music, YouTube, atau Spotify.'],
+  [/^Import failed: Spotify playlist not found.*$/, 'Impor gagal: Playlist Spotify tidak ditemukan — mungkin privat.'],
+  [/^Import failed: No songs could be matched.*$/, 'Impor gagal: Tidak ada lagu yang ketemu di katalog Azusa.'],
   [/^Import failed: (.+)$/, 'Impor gagal: $1'],
+  [/^Matching songs (\d+)\/(\d+)…$/, 'Mencocokkan lagu $1/$2…'],
+  [/^Imported "(.+)" \((\d+) songs, (\d+) not found\)$/, '"$1" diimpor ($2 lagu, $3 tidak ketemu)'],
   [/^Restore failed: (.+)$/, 'Gagal memulihkan: $1'],
   [/^Sleeping in (\d+) min$/, 'Berhenti dalam $1 menit'],
   [/^Speed: (.+)×$/, 'Kecepatan: $1×'],
@@ -3275,7 +3284,7 @@ function viewLibrary(view, tab) {
     const pls = Library.playlists;
     body = `<div class="lib-actions">
         <button class="pill-btn primary" id="btn-newpl">${icon('i-plus')}<span>New playlist</span></button>
-        <button class="pill-btn" id="btn-import">${icon('i-download')}<span>Import from YT Music</span></button>
+        <button class="pill-btn" id="btn-import">${icon('i-download')}<span>Import from link</span></button>
         <button class="pill-btn" id="btn-backup">${icon('i-download')}<span>Backup</span></button>
         <button class="pill-btn" id="btn-restore">${icon('i-upload')}<span>Restore</span></button>
       </div>`;
@@ -3308,13 +3317,13 @@ function openImportForm() {
   const modal = $('#modal');
   const body = $('#modal-body');
   const actions = $('.modal-actions');
-  $('#modal-title').textContent = 'Import from YouTube Music';
+  $('#modal-title').textContent = 'Import from link';
   if (actions) actions.classList.add('hidden');
   body.innerHTML = `<form class="pl-form" id="im-form" autocomplete="off">
       <div class="pl-form-cover im" aria-hidden="true">${icon('i-download')}</div>
       <label class="pl-form-label" for="im-form-url">Link</label>
-      <input id="im-form-url" class="pl-form-input" type="text" inputmode="url" placeholder="https://music.youtube.com/playlist?list=…" />
-      <div class="pl-form-hint">Paste a public YouTube Music playlist, album, artist, or song link.</div>
+      <input id="im-form-url" class="pl-form-input" type="text" inputmode="url" placeholder="https://open.spotify.com/playlist/… atau music.youtube.com/playlist?list=…" />
+      <div class="pl-form-hint" id="im-form-hint">Paste a public YouTube Music, YouTube, or Spotify playlist/album link.</div>
       <div class="pl-form-actions">
         <button type="button" class="pill-btn" id="im-form-cancel">Cancel</button>
         <button type="submit" class="pill-btn primary" id="im-form-go">${icon('i-download')}<span>Import</span></button>
@@ -3330,7 +3339,7 @@ function openImportForm() {
     }
     if (goBtn) { goBtn.disabled = true; goBtn.innerHTML = icon('i-download') + '<span>Importing…</span>'; }
     try {
-      await importFromLink(url);
+      await importFromLink(url, (done, total) => { if (goBtn) goBtn.innerHTML = icon('i-download') + `<span>Matching songs ${done}/${total}…</span>`; const hint = $('#im-form-hint'); if (hint) hint.textContent = `Matching songs ${done}/${total}…`; });
       closeModal();
     } catch (e) {
       toast('Import failed: ' + (e.message || 'try again'));
@@ -3342,10 +3351,65 @@ function openImportForm() {
   modal.classList.remove('hidden');
   setTimeout(() => input && input.focus(), 50);
 }
-async function importFromLink(url) {
+function parseSpotifyLink(url) {
+  const m = String(url || '').trim().match(/(?:open\.spotify\.com\/(?:intl-[a-z]{2}\/)?|spotify:)(playlist|album)[/:]([A-Za-z0-9]{22})/i);
+  return m ? { type: m[1].toLowerCase(), id: m[2] } : null;
+}
+async function importSpotifyLink(sp, onProgress) {
+  let d;
+  try {
+    d = await api(`/api/import/spotify?type=${sp.type}&id=${encodeURIComponent(sp.id)}`);
+  } catch (e) {
+    if (/-> 404/.test(e.message || '')) throw new Error('Spotify playlist not found — it may be private.');
+    throw e;
+  }
+  const tracks = (d.tracks || []).slice(0, 100);
+  if (!tracks.length) throw new Error('Spotify playlist not found — it may be private.');
+  const matched = new Array(tracks.length).fill(null);
+  let done = 0;
+  let next = 0;
+  const worker = async () => {
+    while (next < tracks.length) {
+      const i = next++;
+      const t = tracks[i];
+      try {
+        const q = `${t.title} ${t.artist || ''}`.trim();
+        const r = await api(`/api/search?q=${encodeURIComponent(q)}&filter=songs`);
+        let hit = null;
+        for (const sec of r.sections || []) {
+          hit = (sec.items || []).find((it) => it.videoId && (it.type === 'song' || !it.type));
+          if (hit) break;
+        }
+        if (hit) matched[i] = songFromItem(hit);
+      } catch { /* lagu ini dilewati */ }
+      done++;
+      if (onProgress) onProgress(done, tracks.length);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(5, tracks.length) }, worker));
+  const seen = new Set();
+  const songs = matched.filter((s) => s && s.videoId && !seen.has(s.videoId) && seen.add(s.videoId));
+  if (!songs.length) throw new Error('No songs could be matched in the Azusa catalog.');
+  const name = d.title || 'Imported playlist';
+  const pl = Library.createPlaylist(name);
+  songs.forEach((s) => Library.addToPlaylist(pl.id, s));
+  const missing = tracks.length - songs.length;
+  toast(missing > 0 ? `Imported "${name}" (${songs.length} songs, ${missing} not found)` : `Imported "${name}" (${songs.length} songs)`);
+  if ((location.hash || '').startsWith('#/library')) route();
+  else go('#/library');
+}
+async function importFromLink(url, onProgress) {
   if (!url) return;
+  const sp = parseSpotifyLink(url);
+  if (sp) { await importSpotifyLink(sp, onProgress); return; }
+  if (/spotify/i.test(url)) throw new Error('Link not recognized. Paste a public YouTube Music, YouTube, or Spotify playlist link.');
   toast('Resolving link…');
-  const r = await api(`/api/resolve?url=${encodeURIComponent(url)}`);
+  let r;
+  try {
+    r = await api(`/api/resolve?url=${encodeURIComponent(url)}`);
+  } catch {
+    throw new Error('Link not recognized. Paste a public YouTube Music, YouTube, or Spotify playlist link.');
+  }
   if (r.kind === 'song') {
     let song = { videoId: r.videoId, title: 'Loading…', playlistId: r.playlistId };
     try {

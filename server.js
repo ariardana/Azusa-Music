@@ -906,6 +906,45 @@ app.get('/api/resolve', route(async (req, res) => {
   badRequest('Could not recognize this link. Paste a YouTube Music playlist/album/song link.');
 }));
 
+/* --- import a public Spotify playlist/album via its public embed page ---
+   No login, token, cookie, or API key: the embed page HTML carries a
+   __NEXT_DATA__ JSON with the entity name and trackList (title +
+   subtitle=artist). Embed lists at most ~100 tracks. */
+const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
+app.get('/api/import/spotify', route(async (req, res) => {
+  const type = queryString(req, 'type', { required: true, max: 10, pattern: /^(playlist|album)$/ });
+  const id = queryString(req, 'id', { required: true, max: 22, pattern: SPOTIFY_ID_RE });
+  const data = await cached(`spimport_${type}_${id}`, 10 * 60 * 1000, async () => {
+    const r = await fetchTimeout(`https://open.spotify.com/embed/${type}/${id}`, {
+      headers: { 'User-Agent': HEADERS['User-Agent'], 'Accept-Language': 'id-ID,id;q=0.9,en;q=0.8' },
+    }, 12000);
+    if (r.status === 404) throw new HttpError(404, 'Spotify playlist not found (it may be private)');
+    if (!r.ok) throw new HttpError(502, `Spotify embed request failed (${r.status})`);
+    const html = await r.text();
+    const m = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    if (!m) throw new HttpError(502, 'Spotify embed returned an unexpected page');
+    let entity;
+    try {
+      entity = JSON.parse(m[1])?.props?.pageProps?.state?.data?.entity;
+    } catch {
+      throw new HttpError(502, 'Spotify embed returned invalid data');
+    }
+    if (!entity || !Array.isArray(entity.trackList)) {
+      throw new HttpError(404, 'Spotify playlist not found (it may be private)');
+    }
+    const tracks = (entity.trackList || [])
+      .filter((t) => t && t.title)
+      .slice(0, 100)
+      .map((t) => ({
+        title: String(t.title).slice(0, 300),
+        artist: String(t.subtitle || '').replace(/\u00a0/g, ' ').slice(0, 300),
+      }));
+    if (!tracks.length) throw new HttpError(404, 'Spotify playlist not found (it may be private)');
+    return { title: String(entity.name || entity.title || 'Imported playlist').slice(0, 200), type, tracks };
+  });
+  res.json(data);
+}));
+
 /* --- music download via third-party converter (loader.to) ---
    Highest quality MP3 (320kbps). Our server orchestrates the conversion job:
    start -> poll progress -> hand the final direct file URL to the browser.
