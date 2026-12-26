@@ -1295,7 +1295,7 @@ const Player = {
   pipResumeTries: 0, // capped retries to resume a background-blocked play from the PiP control
   pending: null, // song shown in Now Playing while previous track keeps playing
   loadId: 0,
-  mode: store.get('play_mode', 'video') === 'audio' ? 'audio' : 'video', // default Video; Latar opt-in (stream server masih ditolak)
+  mode: store.get('play_mode', null) === 'video' ? 'video' : 'audio', // default Latar (proxy VM); pilihan tersimpan dihormati
   engine: 'video', // pemutar yang benar-benar jalan untuk lagu ini (fallback bisa beda)
   audio: null, // elemen <audio> mode latar
   _fallbackFor: null, // videoId yang stream-nya gagal -> iframe untuk lagu itu saja
@@ -1361,6 +1361,7 @@ function ensureAudio() {
     if (!isBgEngine() || !a.getAttribute('src')) return;
     const s = Player.current;
     if (!s || a.dataset.vid !== s.videoId) return;
+    if (a.dataset.trying === '1') return; // startAudio menangani fallback sumber
     if (Player._fallbackFor === s.videoId) return;
     setPotDiag('stream', 'stream-gagal', 'stream audio gagal diputar');
     fallbackToIframe(s, Player.loadId, engTime(), 'stream-gagal');
@@ -1474,6 +1475,7 @@ function potDiagText() {
 
 /* Stream gagal: lagu ini saja diputar lewat iframe, lagu berikutnya
    tetap mencoba mode latar. Kode diagnostik ikut di toast. */
+let bgFallbackToastShown = false;
 function fallbackToIframe(song, loadId, startAt = 0, code) {
   const diagCode = code || (potDiag.stream && potDiag.stream.code) || 'stream-gagal';
   if (loadId !== Player.loadId) return;
@@ -1483,7 +1485,10 @@ function fallbackToIframe(song, loadId, startAt = 0, code) {
   stopAudio();
   stopNative();
   syncPlayModeUI();
-  toast(`Background stream unavailable (${diagCode}) — playing video instead`);
+  if (!bgFallbackToastShown) {
+    bgFallbackToastShown = true;
+    toast(`Background stream unavailable (${diagCode}) — playing video instead`);
+  }
   startIframe(song, loadId, startAt, Player.wantPlay);
 }
 
@@ -1589,11 +1594,121 @@ async function mintBrowserPoToken(videoId) {
     return null;
   }
 }
+/* --- Proxy stream VM (solusi online mode Latar) ---
+   IP VM lolos stream YouTube, Vercel datacenter ditolak. URL tunnel
+   Pinggy berputar ~60 menit; watcher VM memperbarui
+   public/proxy-url.json di repo, frontend membacanya dari raw
+   GitHub (CORS * terverifikasi) dengan cache-bust + cache memori
+   5 menit, jadi rotasi URL tidak menunggu deploy Vercel. */
+const PROXY_CONFIG_URL = 'https://raw.githubusercontent.com/ariardana/Azusa-Music/main/public/proxy-url.json';
+let proxyUrlCache = { url: null, at: 0 };
+async function getProxyUrl() {
+  if (typeof window !== 'undefined' && window.__azusaProxyUrl !== undefined) {
+    return window.__azusaProxyUrl || null; // hook tes jsdom
+  }
+  if (proxyUrlCache.url && Date.now() - proxyUrlCache.at < 5 * 60 * 1000) {
+    return proxyUrlCache.url;
+  }
+  try {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), 4000);
+    const r = await fetch(`${PROXY_CONFIG_URL}?t=${Date.now()}`, { signal: c.signal, cache: 'no-store' });
+    clearTimeout(t);
+    if (!r.ok) throw new Error('config ' + r.status);
+    const d = await r.json();
+    const url = d && typeof d.url === 'string' ? d.url.replace(/\/+$/, '') : '';
+    if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(url)) throw new Error('config url tidak valid');
+    proxyUrlCache = { url, at: Date.now() };
+    return url;
+  } catch {
+    return proxyUrlCache.url || null; // config gagal: pakai cache lama bila ada
+  }
+}
+/* Coba putar satu URL audio; true bila benar-benar jalan/termuat.
+   Error listener global ditahan lewat dataset.trying agar fallback
+   antar-sumber ditangani di sini, bukan langsung iframe. */
+async function tryPlayAudioSrc(song, loadId, startAt, autoplay, url, source) {
+  const a = ensureAudio();
+  a.dataset.vid = song.videoId;
+  a.dataset.source = source;
+  a.dataset.trying = '1';
+  Player._pendingSeek = startAt > 0 ? startAt : 0;
+  a.src = url;
+  applyAudioSettings();
+  if (startAt > 0 && a.readyState >= 1) { try { a.currentTime = startAt; Player._pendingSeek = 0; } catch {} }
+  const TIMEOUT = Symbol('audio-timeout');
+  try {
+    if (!autoplay) {
+      const loaded = new Promise((resolve) => {
+        const done = (v) => { cleanup(); resolve(v); };
+        const onOk = () => done(true);
+        const onErr = () => done(false);
+        const cleanup = () => {
+          a.removeEventListener('loadedmetadata', onOk);
+          a.removeEventListener('canplay', onOk);
+          a.removeEventListener('error', onErr);
+        };
+        a.addEventListener('loadedmetadata', onOk);
+        a.addEventListener('canplay', onOk);
+        a.addEventListener('error', onErr);
+        if (a.readyState >= 1) done(true);
+      });
+      const ok = await Promise.race([
+        loaded,
+        new Promise((resolve) => setTimeout(() => resolve(TIMEOUT), 12000)),
+      ]);
+      return ok === true;
+    }
+    const r = await Promise.race([
+      a.play().then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(TIMEOUT), 12000)),
+    ]);
+    return r === true;
+  } catch (e) {
+    if (e && e.name === 'NotAllowedError') return 'not-allowed';
+    return false;
+  } finally {
+    if (loadId === Player.loadId) a.dataset.trying = '';
+  }
+}
 async function startAudio(song, loadId, startAt = 0, autoplay = true) {
   const a = ensureAudio();
   applyAudioSettings();
+  const stale = () => loadId !== Player.loadId
+    || !Player.current || Player.current.videoId !== song.videoId;
+  const finish = (result) => {
+    if (result === 'not-allowed') {
+      Player.wantPlay = false;
+      document.body.classList.add('paused');
+      renderPlayButtons();
+      toast('Tap play to start');
+      return true;
+    }
+    if (!autoplay) renderPlayButtons();
+    return result === true;
+  };
+  // 1) Proxy VM lebih dulu: satu-satunya sumber yang terbukti lolos.
+  let proxyFailed = false;
+  const proxyUrl = await getProxyUrl();
+  if (stale()) return;
+  if (proxyUrl) {
+    const r = await tryPlayAudioSrc(song, loadId, startAt, autoplay,
+      `${proxyUrl}/stream?v=${encodeURIComponent(song.videoId)}`, 'proxy');
+    if (stale()) return;
+    if (r === true || r === 'not-allowed') {
+      setPotDiag('stream', 'stream-ok', 'sumber proxy/vm, stream jalan');
+      finish(r);
+      return;
+    }
+    proxyFailed = true;
+    proxyUrlCache = { url: null, at: 0 }; // URL mungkin basi: baca config segar lagu berikutnya
+    setPotDiag('stream', 'proxy-gagal', 'sumber proxy/vm gagal, mencoba vercel');
+    stopAudio();
+  }
+  // 2) Jalur existing: /api/stream Vercel + poToken browser.
   let data;
   const pot = await mintBrowserPoToken(song.videoId);
+  if (stale()) return;
   try {
     data = await api(`/api/stream?v=${encodeURIComponent(song.videoId)}`
       + (pot ? `&pot=${encodeURIComponent(pot)}` : ''));
@@ -1602,56 +1717,40 @@ async function startAudio(song, loadId, startAt = 0, autoplay = true) {
     const codes = e && e.data && Array.isArray(e.data.codes) && e.data.codes.length
       ? ` (${e.data.codes.join(', ')})` : '';
     if (!pot) {
-      code = 'mint-gagal'; // mint gagal duluan: itu akar masalahnya
+      code = 'mint-gagal';
       setPotDiag('stream', (e && e.reason) || 'login-required',
-        `stream ditolak server${codes}`);
+        `sumber vercel ditolak server${codes}${proxyFailed ? '; proxy/vm juga gagal' : ''}`);
     } else if (e && e.data && e.data.potAttempted === false) {
-      // Token terkirim tapi server tidak mengakuinya (format ditolak):
-      // ini yang terjadi 2026-12-27, padding '=' token kena regex.
       code = 'pot-format-ditolak';
-      setPotDiag('stream', code, `token terkirim (${pot.length} karakter) tapi tidak diakui server${codes}`);
+      setPotDiag('stream', code, `sumber vercel: token terkirim (${pot.length} karakter) tapi tidak diakui server${codes}`);
     } else if (e && e.reason) {
       code = e.reason;
       setPotDiag('stream', code, code === 'pot-ditolak'
-        ? `token ditolak server${codes}`
-        : `stream ditolak server${codes}`);
+        ? `sumber vercel: token ditolak server${codes}${proxyFailed ? '; proxy/vm juga gagal' : ''}`
+        : `sumber vercel ditolak server${codes}`);
     } else {
       code = 'stream-gagal';
-      setPotDiag('stream', code, 'stream gagal diambil');
+      setPotDiag('stream', code, 'sumber vercel: stream gagal diambil');
     }
-    fallbackToIframe(song, loadId, startAt, code);
+    fallbackToIframe(song, loadId, startAt, proxyFailed ? 'proxy-gagal' : code);
     return;
   }
-  if (loadId !== Player.loadId || !Player.current || Player.current.videoId !== song.videoId) return;
+  if (stale()) return;
   if (!data || !data.url) {
-    setPotDiag('stream', 'stream-gagal', 'server tidak memberi URL stream');
+    setPotDiag('stream', 'stream-gagal', 'sumber vercel tidak memberi URL stream');
     fallbackToIframe(song, loadId, startAt, 'stream-gagal');
     return;
   }
-  setPotDiag('stream', 'stream-ok',
-    pot ? 'stream jalan dengan token' : 'stream jalan tanpa token');
-  a.dataset.vid = song.videoId;
-  Player._pendingSeek = startAt > 0 ? startAt : 0;
-  a.src = data.url;
-  applyAudioSettings();
-  if (startAt > 0 && a.readyState >= 1) { try { a.currentTime = startAt; Player._pendingSeek = 0; } catch {} }
-  if (!autoplay) { renderPlayButtons(); return; }
-  try {
-    await a.play();
-  } catch (e) {
-    if (loadId !== Player.loadId) return;
-    if (e && e.name === 'NotAllowedError') {
-      // Autoplay ditolak browser (mis. ganti mode): jangan fallback,
-      // user tinggal ketuk putar.
-      Player.wantPlay = false;
-      document.body.classList.add('paused');
-      renderPlayButtons();
-      toast('Tap play to start');
-    } else {
-      setPotDiag('stream', 'stream-gagal', 'stream audio gagal diputar');
-      fallbackToIframe(song, loadId, startAt, 'stream-gagal');
-    }
+  const r = await tryPlayAudioSrc(song, loadId, startAt, autoplay, data.url, 'vercel');
+  if (stale()) return;
+  if (r === true || r === 'not-allowed') {
+    setPotDiag('stream', 'stream-ok',
+      `sumber vercel, stream jalan ${pot ? 'dengan token' : 'tanpa token'}`);
+    finish(r);
+    return;
   }
+  setPotDiag('stream', 'stream-gagal', 'sumber vercel: stream audio gagal diputar');
+  fallbackToIframe(song, loadId, startAt, 'stream-gagal');
 }
 function parseDurSec(d) {
   if (typeof d === 'number') return d;
