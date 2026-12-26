@@ -125,8 +125,8 @@ const I18N_ID = {
   'Minimize': 'Perkecil', 'Toggle theme': 'Ganti tema', 'Settings': 'Pengaturan',
   'Account': 'Akun', 'Appearance': 'Tampilan', 'Data': 'Data', 'About': 'Tentang',
   'Playback': 'Pemutaran', 'Background': 'Latar',
-  'For background playback, use Picture-in-Picture from the player — music keeps playing when you leave Chrome. Background stream mode is experimental: YouTube often blocks the stream, and playback falls back to video.':
-    'Buat musik tetap jalan di latar, pakai Picture-in-Picture dari pemutar — tetap jalan saat keluar Chrome. Mode Latar masih eksperimental: stream sering diblokir YouTube dan pemutaran balik ke video.',
+  'For background playback, open the player and tap Widget (Picture-in-Picture) — music keeps playing when you leave Chrome.':
+    'Buat musik tetap jalan di latar, buka pemutar lalu ketuk Widget (Picture-in-Picture) — tetap jalan saat keluar Chrome.',
   'Background stream unavailable — playing video instead': 'Stream latar tidak tersedia — diputar lewat video',
   'Background mode is on — no video or floating widget': 'Mode Latar nyala — tanpa video dan widget melayang',
   'Tap play to start': 'Ketuk putar untuk mulai',
@@ -1048,11 +1048,7 @@ function viewSettings(view) {
         <div class="set-item">
           <div class="set-item-meta">
             <div class="set-item-label">Playback</div>
-            <div class="set-item-desc">For background playback, use Picture-in-Picture from the player — music keeps playing when you leave Chrome. Background stream mode is experimental: YouTube often blocks the stream, and playback falls back to video.</div>
-          </div>
-          <div class="seg" role="group" aria-label="Playback">
-            ${segBtn('set-playmode', 'video', 'Video', playMode() === 'video')}
-            ${segBtn('set-playmode', 'audio', 'Background', playMode() === 'audio')}
+            <div class="set-item-desc">For background playback, open the player and tap Widget (Picture-in-Picture) — music keeps playing when you leave Chrome.</div>
           </div>
         </div>
       </section>
@@ -1267,7 +1263,7 @@ const Player = {
   pipResumeTries: 0, // capped retries to resume a background-blocked play from the PiP control
   pending: null, // song shown in Now Playing while previous track keeps playing
   loadId: 0,
-  mode: store.get('play_mode', 'video') === 'audio' ? 'audio' : 'video', // pilihan user
+  mode: 'video', // mode Latar dinonaktifkan: stream diblokir YouTube dari server; PiP cara latar resmi
   engine: 'video', // pemutar yang benar-benar jalan untuk lagu ini (fallback bisa beda)
   audio: null, // elemen <audio> mode latar
   _fallbackFor: null, // videoId yang stream-nya gagal -> iframe untuk lagu itu saja
