@@ -4,6 +4,7 @@
 
 **Pemutar musik web gratis** bergaya Spotify, katalog [YouTube Music](https://music.youtube.com). Tanpa akun.
 
+- **Website:** [azusa-music.vercel.app](https://azusa-music.vercel.app)
 - **Repo:** [github.com/ariardana/Azusa-Music](https://github.com/ariardana/Azusa-Music)
 - **Fork dari:** [ramax100/YT-Music-Mod](https://github.com/ramax100/YT-Music-Mod)
 
@@ -23,7 +24,7 @@ Tidak berafiliasi dengan YouTube, Google, atau Spotify.
 
 ## Cara memakai website
 
-1. Buka situs **Azusa Music**
+1. Buka **[azusa-music.vercel.app](https://azusa-music.vercel.app)**
 2. Cari lagu, atau pilih dari Home / Charts / Browse all
 3. Lagu pertama langsung play. Kalau klik lagu lain, Now Playing menampilkan lagu baru — tekan **Play** untuk mengganti putaran
 4. Ikon hati = favorit. **Playlist** = simpan ke folder. Di halaman album/artis, **Save** masuk tab Saved
