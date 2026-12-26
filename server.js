@@ -721,6 +721,19 @@ const STREAM_TIMEOUT_MS = 7_000;
    On Vercel (datacenter IP) IOS/ANDROID without visitorData returned
    LOGIN_REQUIRED for every song, hence visitorData first + VR first. */
 const STREAM_CLIENTS = {
+  // VISIONOS 1.04 resep NewPipeExtractor (2026-12-27): endpoint
+  // youtubei.googleapis.com + t acak + id, UA aplikasi visionOS,
+  // X-Goog-Api-Format-Version 2, cpn, visitorData dari visitor_id.
+  // Terbukti VM 2 lagu: OK + itag 140 + Range 206. Client pertama.
+  visionos104: {
+    client: {
+      clientName: 'VISIONOS', clientVersion: '1.04', deviceMake: 'Apple',
+      deviceModel: 'RealityDevice17,1', osName: 'visionOS',
+      osVersion: '26.6.0.23O770', hl: 'en', gl: 'US',
+    },
+    ua: 'com.google.visionos.youtube/1.04 (RealityDevice17,1; visionOS 26.6.0.23O770)',
+    newPipe: true,
+  },
   // VISIONOS (Apple Vision Pro) 1.02: direct unsigned URLs, no poToken,
   // no JS player — yt-dlp's anonymous default since 2026-08 after
   // ANDROID_VR was shut down. Verified from VM 2026-12-27 on 3 catalog
@@ -774,17 +787,56 @@ async function getVisitorData(force = false) {
   return vd;
 }
 
+/* visitorData khusus resep NewPipe: endpoint visitor_id dengan UA
+   visionOS. Cache 20 menit; gagal -> null (rantai lama tetap jalan). */
+let npVisitorCache = { v: null, t: 0 };
+async function getNewPipeVisitorData() {
+  if (npVisitorCache.v && Date.now() - npVisitorCache.t < 20 * 60 * 1000) return npVisitorCache.v;
+  const def = STREAM_CLIENTS.visionos104;
+  const res = await fetchTimeout(
+    'https://youtubei.googleapis.com/youtubei/v1/visitor_id?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': def.ua,
+        'X-Goog-Api-Format-Version': '2',
+      },
+      body: JSON.stringify({ context: { client: def.client } }),
+    },
+    STREAM_TIMEOUT_MS
+  );
+  if (!res.ok) throw new Error(`visitor_id ${res.status}`);
+  const d = await res.json();
+  const vd = (d.responseContext || {}).visitorData || null;
+  if (vd) npVisitorCache = { v: vd, t: Date.now() };
+  return vd;
+}
+function randomToken(n) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  let out = '';
+  const bytes = require('crypto').randomBytes(n);
+  for (const b of bytes) out += chars[b % chars.length];
+  return out;
+}
+
 /* One player attempt. Resolves the stream object, rejects with a short
    status string (never the stream URL) for the final 502 message. */
-async function tryStreamClient(videoId, { client, ua, clientId }, visitorData, poToken) {
+async function tryStreamClient(videoId, { client, ua, clientId, newPipe }, visitorData, poToken) {
   const c = visitorData ? { ...client, visitorData } : client;
   let res;
   try {
     res = await fetchTimeout(
-      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      newPipe
+        ? `https://youtubei.googleapis.com/youtubei/v1/player?t=${randomToken(16)}&id=${encodeURIComponent(videoId)}&prettyPrint=false`
+        : 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       {
         method: 'POST',
-        headers: {
+        headers: newPipe ? {
+          'Content-Type': 'application/json',
+          'User-Agent': ua,
+          'X-Goog-Api-Format-Version': '2',
+        } : {
           'Content-Type': 'application/json',
           'User-Agent': ua,
           ...(clientId ? {
@@ -795,7 +847,14 @@ async function tryStreamClient(videoId, { client, ua, clientId }, visitorData, p
           Origin: 'https://www.youtube.com',
           Referer: 'https://www.youtube.com/',
         },
-        body: JSON.stringify({
+        body: JSON.stringify(newPipe ? {
+          context: { client: c },
+          videoId,
+          cpn: randomToken(16),
+          ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
+          contentCheckOk: true,
+          racyCheckOk: true,
+        } : {
           context: { client: c },
           videoId,
           playbackContext: { contentPlaybackContext: { signatureTimestamp: await getSignatureTimestamp() } },
@@ -949,6 +1008,14 @@ async function fetchStreamUrl(videoId, clientPot) {
   };
   let vd = null;
   try { vd = await getVisitorData(); } catch { /* fall through without */ }
+  // Resep NewPipe VISIONOS 1.04 paling dulu (visitorData-nya sendiri).
+  if (process.env.AZUSA_FORCE_POT !== '1') {
+    let npVd = null;
+    try { npVd = await getNewPipeVisitorData(); } catch { /* coba tanpa */ }
+    const np = await attempt(STREAM_CLIENTS.visionos104, npVd || vd, clientPot || undefined,
+      clientPot ? 'pot-browser' : 'biasa');
+    if (np) return np;
+  }
   // Token dari browser user (IP residensial) dicoba paling dulu:
   // eksperimen Ari 2026-12-27, token server tidak mengangkat blokir
   // datacenter. Gagal -> rantai biasa -> mint server -> 502.
