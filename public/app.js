@@ -4821,9 +4821,23 @@ function tryPipResume() {
   try { Player.yt.playVideo(); } catch {}
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) Player.pipResumeTries = 0; // fresh budget each time we come back
+  if (!document.hidden) { Player.pipResumeTries = 0; return; } // fresh budget each time we come back
+  // Keluar Chrome selagi lagu jalan -> masuk PiP otomatis biar musik lanjut.
+  // Chrome bisa menolak tanpa gestur; kalau ditolak, resume loop tetap dicoba.
+  if (Player.wantPlay && Player.current && playMode() === 'video' && !document.pictureInPictureElement) {
+    Player.floatOn = true;
+    document.body.classList.add('float-mode');
+    startSystemPip().then((ok) => { if (ok) syncPipVideo(); });
+  }
   tryPipResume();
 });
+try {
+  if (navigator.mediaSession && navigator.mediaSession.setActionHandler) {
+    navigator.mediaSession.setActionHandler('enterpictureinpicture', () => {
+      if (Player.current) { Player.floatOn = true; startSystemPip().then((ok) => { if (ok) syncPipVideo(); }); }
+    });
+  }
+} catch {}
 setInterval(() => {
   if (document.hidden) tryPipResume();
 }, 1200);
