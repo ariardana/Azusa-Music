@@ -51,9 +51,10 @@ app.use(express.static(path.join(__dirname, 'public')));
    400 bad input, 404 unknown /api path, 502 upstream failure,
    504 upstream timeout, 500 anything unexpected (message not leaked). */
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra = null) {
     super(message);
     this.status = status;
+    this.extra = extra; // field terstruktur tambahan (mis. reason), tanpa rahasia
   }
 }
 const badRequest = (message) => {
@@ -61,7 +62,7 @@ const badRequest = (message) => {
 };
 
 function sendError(res, e) {
-  if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
+  if (e instanceof HttpError) return res.status(e.status).json({ error: e.message, ...(e.extra || {}) });
   // Log server-side for debugging, but strip URLs: upstream URLs can
   // carry API keys (loader.to) and must never end up in logs.
   const detail = String((e && e.message) || e).replace(/https?:\/\/\S+/g, '[url]');
@@ -936,11 +937,13 @@ async function getSignatureTimestamp() {
 
 async function fetchStreamUrl(videoId, clientPot) {
   const statuses = [];
-  const attempt = async (def, vd, poToken) => {
+  const attempts = []; // {kind: 'pot-browser'|'biasa'|'pot-server', msg}
+  const attempt = async (def, vd, poToken, kind = 'biasa') => {
     try {
       return await tryStreamClient(videoId, def, vd, poToken);
     } catch (e) {
       statuses.push(e.message);
+      attempts.push({ kind, msg: e.message });
       return null;
     }
   };
@@ -950,8 +953,8 @@ async function fetchStreamUrl(videoId, clientPot) {
   // eksperimen Ari 2026-12-27, token server tidak mengangkat blokir
   // datacenter. Gagal -> rantai biasa -> mint server -> 502.
   if (clientPot) {
-    const hit = await attempt(STREAM_CLIENTS.visionos, vd, clientPot)
-      || await attempt(STREAM_CLIENTS.vr, vd, clientPot);
+    const hit = await attempt(STREAM_CLIENTS.visionos, vd, clientPot, 'pot-browser')
+      || await attempt(STREAM_CLIENTS.vr, vd, clientPot, 'pot-browser');
     if (hit) return hit;
   }
   const forcePot = process.env.AZUSA_FORCE_POT === '1'; // test hook: skip plain chain
@@ -989,13 +992,26 @@ async function fetchStreamUrl(videoId, clientPot) {
   // it. This is the datacenter path; locally it rarely runs.
   try {
     const poToken = await mintPoToken(videoId);
-    const withPot = await attempt(STREAM_CLIENTS.visionos, vd, poToken)
-      || await attempt(STREAM_CLIENTS.vr, vd, poToken);
+    const withPot = await attempt(STREAM_CLIENTS.visionos, vd, poToken, 'pot-server')
+      || await attempt(STREAM_CLIENTS.vr, vd, poToken, 'pot-server');
     if (withPot) return withPot;
   } catch (e) {
     statuses.push(`poToken mint failed (${e.message})`);
+    attempts.push({ kind: 'mint-server', msg: e.message });
   }
-  throw new HttpError(502, `Audio stream unavailable: ${statuses[statuses.length - 1] || 'no client worked'}`);
+  // Reason terstruktur buat diagnostik frontend; tidak pernah berisi token.
+  const potAttempts = attempts.filter((a) => a.kind === 'pot-browser');
+  const loginRequired = (a) => /LOGIN_REQUIRED/.test(a.msg);
+  let reason = 'stream-gagal';
+  if (clientPot && potAttempts.length && potAttempts.every(loginRequired)) reason = 'pot-ditolak';
+  else if (clientPot && potAttempts.length) reason = 'pot-gagal';
+  else if (attempts.some((a) => a.kind === 'mint-server')
+    && !attempts.some((a) => a.kind !== 'mint-server')) reason = 'mint-server-gagal';
+  else if (attempts.length && attempts.every((a) => loginRequired(a) || a.kind === 'mint-server')) reason = 'login-required';
+  const codes = [...new Set(attempts.map((a) => (a.msg.match(/\(([A-Z_]+)\)/) || [])[1]).filter(Boolean))];
+  throw new HttpError(502,
+    `Audio stream unavailable: ${statuses[statuses.length - 1] || 'no client worked'}`,
+    { reason, potAttempted: !!clientPot, codes });
 }
 
 app.get('/api/stream', route(async (req, res) => {

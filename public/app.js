@@ -12,7 +12,19 @@ const icon = (id, cls = 'ic') => `<svg class="${cls}"><use href="#${id}"/></svg>
 
 const api = async (path) => {
   const r = await fetch(path);
-  if (!r.ok) throw new Error(`${path} -> ${r.status}`);
+  if (!r.ok) {
+    let data = null;
+    try { data = await r.json(); } catch { /* body bukan JSON */ }
+    const safePath = String(path).replace(/([?&]pot=)[^&]*/g, '$1[redacted]');
+    const e = new Error(`${safePath} -> ${r.status}`);
+    e.status = r.status;
+    if (data && typeof data === 'object') {
+      e.data = data;
+      if (data.reason) e.reason = data.reason;
+      if (data.error) e.serverError = data.error;
+    }
+    throw e;
+  }
   return r.json();
 };
 
@@ -128,6 +140,7 @@ const I18N_ID = {
   'For background playback, open the player and tap Widget (Picture-in-Picture) — music keeps playing when you leave Chrome.':
     'Buat musik tetap jalan di latar, buka pemutar lalu ketuk Widget (Picture-in-Picture) — tetap jalan saat keluar Chrome.',
   'Background stream unavailable — playing video instead': 'Stream latar tidak tersedia — diputar lewat video',
+  'Background token': 'Token latar',
   'Background mode is on — no video or floating widget': 'Mode Latar nyala — tanpa video dan widget melayang',
   'Tap play to start': 'Ketuk putar untuk mulai',
   'Theme': 'Tema', 'Dark': 'Gelap', 'Light': 'Terang', 'Language': 'Bahasa',
@@ -254,6 +267,8 @@ const I18N_PATTERNS = [
   [/^Import failed: Spotify playlist not found.*$/, 'Impor gagal: Playlist Spotify tidak ditemukan — mungkin privat.'],
   [/^Import failed: No songs could be matched.*$/, 'Impor gagal: Tidak ada lagu yang ketemu di katalog Azusa.'],
   [/^Import failed: (.+)$/, 'Impor gagal: $1'],
+  [/^Background stream unavailable \(([a-z-]+)\) — playing video instead$/,
+    'Stream latar tidak tersedia ($1) — diputar lewat video'],
   [/^Matching songs (\d+)\/(\d+)…$/, 'Mencocokkan lagu $1/$2…'],
   [/^Imported "(.+)" \((\d+) songs, (\d+) not found\)$/, '"$1" diimpor ($2 lagu, $3 tidak ketemu)'],
   [/^Restore failed: (.+)$/, 'Gagal memulihkan: $1'],
@@ -1063,6 +1078,11 @@ function viewSettings(view) {
             ${segBtn('set-playmode', 'video', 'Video', playMode() === 'video')}
           </div>
         </div>
+        <div class="set-item">
+          <div class="set-item-meta">
+            <div class="set-item-desc" id="set-pot-diag">${esc(potDiagText())}</div>
+          </div>
+        </div>
       </section>
       <section class="set-card">
         <h2 class="set-card-title">Data</h2>
@@ -1342,7 +1362,8 @@ function ensureAudio() {
     const s = Player.current;
     if (!s || a.dataset.vid !== s.videoId) return;
     if (Player._fallbackFor === s.videoId) return;
-    fallbackToIframe(s, Player.loadId, engTime());
+    setPotDiag('stream-gagal', 'stream audio gagal diputar');
+    fallbackToIframe(s, Player.loadId, engTime(), 'stream-gagal');
   });
   return a;
 }
@@ -1422,9 +1443,31 @@ function applyAudioSettings() {
   try { a.volume = Math.max(0, Math.min(1, vol / 100)); } catch {}
   try { a.playbackRate = Player.speed || 1; } catch {}
 }
+/* Diagnostik token latar: status mint terakhir + hasil stream,
+   ditampilkan di Pengaturan -> Pemutaran. Tidak pernah menyimpan
+   tokennya, hanya status/alasan singkat. */
+let potDiag = (() => {
+  try {
+    const d = JSON.parse(localStorage.getItem('smw_pot_diag') || 'null');
+    if (d && typeof d === 'object' && d.code) return d;
+  } catch { /* abaikan */ }
+  return { code: 'belum-dicoba', detail: 'belum dicoba', at: 0 };
+})();
+function setPotDiag(code, detail) {
+  potDiag = { code, detail: String(detail || code).slice(0, 160), at: Date.now() };
+  try { localStorage.setItem('smw_pot_diag', JSON.stringify(potDiag)); } catch { /* abaikan */ }
+  const el = document.getElementById('set-pot-diag');
+  if (el) el.textContent = potDiagText();
+}
+function potDiagText() {
+  const label = LANG === 'id' ? 'Token latar' : 'Background token';
+  return `${label}: ${potDiag.detail} (${potDiag.code})`;
+}
+
 /* Stream gagal: lagu ini saja diputar lewat iframe, lagu berikutnya
-   tetap mencoba mode latar. */
-function fallbackToIframe(song, loadId, startAt = 0) {
+   tetap mencoba mode latar. Kode diagnostik ikut di toast. */
+function fallbackToIframe(song, loadId, startAt = 0, code) {
+  const diagCode = code || potDiag.code || 'stream-gagal';
   if (loadId !== Player.loadId) return;
   if (!Player.current || Player.current.videoId !== song.videoId) return;
   Player._fallbackFor = song.videoId;
@@ -1432,7 +1475,7 @@ function fallbackToIframe(song, loadId, startAt = 0) {
   stopAudio();
   stopNative();
   syncPlayModeUI();
-  toast('Background stream unavailable — playing video instead');
+  toast(`Background stream unavailable (${diagCode}) — playing video instead`);
   startIframe(song, loadId, startAt, Player.wantPlay);
 }
 
@@ -1483,9 +1526,25 @@ async function createBrowserMinter() {
     webPoSignalOutput
   );
 }
+function potMintErrorDetail(e) {
+  const m = String((e && e.message) || e || 'unknown');
+  if (/GenerateIT \d+/.test(m)) return m.match(/GenerateIT \d+/)[0];
+  if (/no interpreter/.test(m)) return 'interpreter BotGuard kosong';
+  if (/no integrity token/.test(m)) return 'integrity token kosong';
+  if (/import|Failed to fetch|NetworkError|Load failed/i.test(m)) return 'gagal memuat/menghubungi layanan token';
+  return m.replace(/https?:\/\/\S+/g, '[url]').slice(0, 80);
+}
 async function mintBrowserPoToken(videoId) {
   if (typeof window !== 'undefined' && window.__azusaMintPot) {
-    return window.__azusaMintPot(videoId); // hook tes jsdom
+    try {
+      const t = await window.__azusaMintPot(videoId); // hook tes jsdom
+      if (t) setPotDiag('mint-ok', `mint sukses (${String(t).length} karakter)`);
+      else setPotDiag('mint-gagal', 'mint gagal: token kosong');
+      return t || null;
+    } catch (e) {
+      setPotDiag('mint-gagal', `mint gagal: ${potMintErrorDetail(e)}`);
+      return null;
+    }
   }
   const work = (async () => {
     if (!potMinter || Date.now() - potMinterAt > 6 * 60 * 60 * 1000) {
@@ -1499,25 +1558,58 @@ async function mintBrowserPoToken(videoId) {
     return potMinter.mintAsWebsafeString(videoId);
   })();
   // Jangan tahan pemutaran: mint lambat/gagal -> tanpa token.
-  return Promise.race([
-    work,
-    new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
-  ]).catch(() => null);
+  const TIMEOUT = Symbol('pot-timeout');
+  try {
+    const t = await Promise.race([
+      work,
+      new Promise((resolve) => setTimeout(() => resolve(TIMEOUT), 8000)),
+    ]);
+    if (t === TIMEOUT) {
+      setPotDiag('mint-gagal', 'mint gagal: timeout 8 detik');
+      return null;
+    }
+    if (t) setPotDiag('mint-ok', `mint sukses (${String(t).length} karakter)`);
+    else setPotDiag('mint-gagal', 'mint gagal: token kosong');
+    return t || null;
+  } catch (e) {
+    setPotDiag('mint-gagal', `mint gagal: ${potMintErrorDetail(e)}`);
+    return null;
+  }
 }
 async function startAudio(song, loadId, startAt = 0, autoplay = true) {
   const a = ensureAudio();
   applyAudioSettings();
   let data;
+  const pot = await mintBrowserPoToken(song.videoId);
   try {
-    const pot = await mintBrowserPoToken(song.videoId);
     data = await api(`/api/stream?v=${encodeURIComponent(song.videoId)}`
       + (pot ? `&pot=${encodeURIComponent(pot)}` : ''));
-  } catch {
-    fallbackToIframe(song, loadId, startAt);
+  } catch (e) {
+    let code;
+    if (!pot) {
+      code = 'mint-gagal'; // mint gagal duluan: itu akar masalahnya, detail sudah tercatat
+    } else if (e && e.reason) {
+      code = e.reason;
+      const codes = e.data && Array.isArray(e.data.codes) && e.data.codes.length
+        ? ` (${e.data.codes.join(', ')})` : '';
+      setPotDiag(code, code === 'pot-ditolak'
+        ? `mint sukses, token ditolak server${codes}`
+        : `stream ditolak server${codes}`);
+    } else {
+      code = 'stream-gagal';
+      setPotDiag(code, 'stream gagal diambil');
+    }
+    fallbackToIframe(song, loadId, startAt, code);
     return;
   }
   if (loadId !== Player.loadId || !Player.current || Player.current.videoId !== song.videoId) return;
-  if (!data || !data.url) { fallbackToIframe(song, loadId, startAt); return; }
+  if (!data || !data.url) {
+    setPotDiag('stream-gagal', 'server tidak memberi URL stream');
+    fallbackToIframe(song, loadId, startAt, 'stream-gagal');
+    return;
+  }
+  setPotDiag(pot ? 'mint-ok' : 'stream-ok',
+    pot ? 'mint sukses, stream jalan' : 'stream jalan tanpa token');
   a.dataset.vid = song.videoId;
   Player._pendingSeek = startAt > 0 ? startAt : 0;
   a.src = data.url;
@@ -1536,7 +1628,8 @@ async function startAudio(song, loadId, startAt = 0, autoplay = true) {
       renderPlayButtons();
       toast('Tap play to start');
     } else {
-      fallbackToIframe(song, loadId, startAt);
+      setPotDiag('stream-gagal', 'stream audio gagal diputar');
+      fallbackToIframe(song, loadId, startAt, 'stream-gagal');
     }
   }
 }
