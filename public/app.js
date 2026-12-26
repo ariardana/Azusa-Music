@@ -875,7 +875,13 @@ const Account = (() => {
     }
     sb.auth.onAuthStateChange((event, session) => {
       if (session && session.user) enter(session);
-      else if (event === 'SIGNED_OUT') exit();
+      else if (event === 'SIGNED_OUT') {
+        // signOut lama yang selesai telat tidak boleh membunuh login baru:
+        // kalau token sesi baru sudah ada, abaikan.
+        let hasToken = false;
+        try { hasToken = Object.keys(localStorage).some((k) => /^sb-.*-auth-token/.test(k)); } catch {}
+        if (!hasToken) exit();
+      }
     });
     try {
       const { data } = await Promise.race([
@@ -883,9 +889,11 @@ const Account = (() => {
         new Promise((res) => setTimeout(() => res({ data: {} }), 8000)),
       ]);
       if (data && data.session) await enter(data.session);
-      else showAuth();
+      // Pengecekan sesi yang telat selesai tidak boleh menarik user yang
+      // sudah login duluan balik ke layar login.
+      else if (!user && !entering) showAuth();
     } catch {
-      showAuth();
+      if (!user && !entering) showAuth();
     }
   }
 
