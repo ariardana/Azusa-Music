@@ -2244,10 +2244,20 @@ async function loadSpotifyHome() {
     <div class="sp-note">${id ? 'Memuat rekomendasi Spotify…' : 'Loading your Spotify recommendations…'}</div></div>`;
   try {
     let html = '';
+    let oauthFailed = false;
     if (spotifyOAuthToken()) {
-      const sections = await spotifyOAuthSections(id);
-      html += sections.map((sec) => shelfHTML(sec)).join('');
-    } else {
+      try {
+        const sections = await spotifyOAuthSections(id);
+        html += sections.map((sec) => shelfHTML(sec)).join('');
+      } catch (e) {
+        /* Akun gratis / aplikasi Development Mode: API resmi menolak 403.
+           Jatuh ke cara cookie bila sudah terhubung, selain itu tampilkan
+           petunjuknya supaya user tidak nyangkut di error. */
+        if (!spotifyCreds()) throw e;
+        oauthFailed = true;
+      }
+    }
+    if (!html && (oauthFailed || !spotifyOAuthToken())) {
       const [home, library] = await Promise.all([
         spotifyApi('/api/spotify/home'),
         spotifyApi('/api/spotify/library').catch(() => ({ items: [] })),
@@ -2267,7 +2277,9 @@ async function loadSpotifyHome() {
   } catch (e) {
     if (!document.body.contains(slot)) return;
     slot.innerHTML = `<div class="shelf"><div class="shelf-title">${id ? 'Dari Spotify kamu' : 'From your Spotify'}</div>
-      <div class="sp-note">${esc(e.message || '')}
+      <div class="sp-note">${esc(e.message || '')} ${id
+        ? 'Akun gratis bisa memakai cara cookie sp_dc di Pengaturan (bagian Alternatif).'
+        : 'Free accounts can use the sp_dc cookie method in Settings (Alternative section).'}
       <button type="button" class="pill-btn sp-open-settings">${id ? 'Buka Pengaturan' : 'Open Settings'}</button></div></div>`;
     const btn = $('.sp-open-settings', slot);
     if (btn) btn.addEventListener('click', openSettings);
