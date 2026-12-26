@@ -2356,6 +2356,25 @@ async function viewHome(view) {
   Spotify.loadHome();
 }
 
+/* "Mix for you" — rak personal dari riwayat/favorit lokal (tanpa akun) */
+async function loadMixForYou() {
+  const hist = Library.history;
+  const seeds = [...Library.favorites, ...hist].filter((s) => s.videoId);
+  if (!seeds.length) return;
+  const slot = $('#mix-slot');
+  if (!slot) return;
+  try {
+    const seed = seeds[Math.floor(Math.random() * Math.min(5, seeds.length))];
+    const d = await api(`/api/next?videoId=${encodeURIComponent(seed.videoId)}`);
+    const items = (d.queue || []).slice(1, 13).map((q) => ({
+      type: 'song', videoId: q.videoId, title: q.title, subtitle: q.artist, thumbnail: q.thumbnail,
+    }));
+    if (!items.length) return;
+    slot.innerHTML = shelfHTML({ title: `Mix for you · based on “${seed.title}”`, items });
+    bindItems(slot);
+  } catch {}
+}
+
 /* ---- Search ---- */
 const SEARCH_TYPE_LABEL = { song: 'Songs', video: 'Videos', album: 'Albums', artist: 'Artists', playlist: 'Playlists', browse: 'More' };
 function pushRecentSearch(q) {
