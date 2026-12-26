@@ -1648,9 +1648,11 @@ html[data-accent="red"] .logo-img, html[data-accent="red"] .splash-logo { filter
 .accent-dot.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--text); }
 
 /* ---- akun Azusa: layar login + pengaturan akun ---- */
-#auth { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center;
+#auth { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center;
   padding: 20px; overflow-y: auto; background: var(--bg); }
 #auth.hidden { display: none; }
+#app.hidden { display: none !important; }
+body.auth-on #nav-mobile, body.auth-on #miniplayer, body.auth-on #nowplaying { display: none !important; }
 .auth-card { width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--border, rgba(255,255,255,.08));
   border-radius: 20px; padding: 32px 28px; text-align: center; box-shadow: var(--shadow, 0 16px 48px rgba(0,0,0,.45)); }
 .auth-logo { border-radius: 16px; margin: 0 auto 14px; display: block; }

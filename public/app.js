@@ -531,8 +531,8 @@ const Account = (() => {
     if ('mediaSession' in navigator) {
       try { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; } catch { /* abaikan */ }
     }
-    renderNowPlaying();
-    updateLikeButtons();
+    try { renderNowPlaying(); } catch { /* abaikan */ }
+    try { updateLikeButtons(); } catch { /* abaikan */ }
   }
 
   /* Buang seluruh cache library + antrean persisten (ganti akun/hapus akun). */
@@ -680,15 +680,17 @@ const Account = (() => {
   function showAuth(message) {
     const auth = $('#auth');
     const app = $('#app');
-    if (app) app.classList.add('hidden');
-    if (auth) auth.classList.remove('hidden');
+    if (app) { app.classList.add('hidden'); app.style.display = 'none'; }
+    if (auth) { auth.classList.remove('hidden'); auth.style.display = 'flex'; }
+    document.body.classList.add('auth-on');
     if (message) authError(message);
   }
   function hideAuth() {
     const auth = $('#auth');
     const app = $('#app');
-    if (auth) auth.classList.add('hidden');
-    if (app) app.classList.remove('hidden');
+    if (auth) { auth.classList.add('hidden'); auth.style.display = 'none'; }
+    if (app) { app.classList.remove('hidden'); app.style.display = ''; }
+    document.body.classList.remove('auth-on');
   }
   function authError(msg) {
     const box = $('#auth-error');
@@ -837,12 +839,29 @@ const Account = (() => {
     // Lagu akun lama tidak boleh tertinggal di miniplayer/antrean.
     // Cache + smw_cache_owner + qstate sengaja dipertahankan: login lagi
     // akun yang sama langsung pulih; akun berbeda dibersihkan di enter().
-    resetPlayerUI();
-    closeNowPlaying();
-    const view = $('#view');
-    if (view) view.innerHTML = '';
-    renderSidebarLibrary();
+    // Semua langkah dibungkus: showAuth() WAJIB tercapai apa pun yang gagal.
+    try { resetPlayerUI(); } catch { /* abaikan */ }
+    try { closeNowPlaying(); } catch { /* abaikan */ }
+    try { const view = $('#view'); if (view) view.innerHTML = ''; } catch { /* abaikan */ }
+    try { renderSidebarLibrary(); } catch { /* abaikan */ }
     showAuth();
+  }
+
+  /* Keluar instan, tidak bisa menggantung: UI ke layar login DULU, token
+     sesi lokal dibuang paksa (refresh tidak masuk lagi), signOut server
+     dijalankan tanpa ditunggu. Dulu exit() menunggu signOut() yang bisa
+     menggantung lama di jaringan lambat -> tombol Keluar terasa mati. */
+  function forceSignOut() {
+    exit();
+    try {
+      Object.keys(localStorage)
+        .filter((k) => /^sb-.*-auth-token/.test(k))
+        .forEach((k) => localStorage.removeItem(k));
+    } catch { /* abaikan */ }
+    try {
+      const p = sb && sb.auth && sb.auth.signOut({ scope: 'local' });
+      if (p && p.catch) p.catch(() => {});
+    } catch { /* abaikan */ }
   }
 
   async function boot() {
@@ -903,10 +922,9 @@ const Account = (() => {
       }
     });
     const outBtn = $('#acc-logout', body);
-    if (outBtn) outBtn.addEventListener('click', async () => {
-      closeModal();
-      try { await sb.auth.signOut(); } catch { /* abaikan */ }
-      exit();
+    if (outBtn) outBtn.addEventListener('click', () => {
+      try { closeModal(); } catch { /* abaikan */ }
+      forceSignOut();
     });
     const delBtn = $('#acc-delete', body);
     if (delBtn) delBtn.addEventListener('click', async () => {
@@ -929,10 +947,9 @@ const Account = (() => {
         clearLibraryCache();
         localStorage.removeItem('smw_cache_owner');
         localStorage.removeItem('smw_migrated_' + user.id);
-        closeModal();
+        try { closeModal(); } catch { /* abaikan */ }
         toast(id() ? 'Data akunmu sudah dihapus' : 'Your account data was deleted');
-        try { await sb.auth.signOut(); } catch { /* abaikan */ }
-        exit();
+        forceSignOut();
       } catch (e) {
         toast(friendlyError(e));
         delBtn.disabled = false;
@@ -1012,7 +1029,7 @@ function viewSettings(view) {
           <img class="about-logo" src="/logo.svg" width="56" height="56" alt="Azusa Music" />
           <div>
             <div class="about-name">Azusa Music</div>
-            <div class="about-ver">Version 20261226m</div>
+            <div class="about-ver">Version 20261226n</div>
           </div>
         </div>
         <div class="acc-note">Forked from ramax100/YT-Music-Mod, with thanks.</div>
