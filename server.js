@@ -720,6 +720,20 @@ const STREAM_TIMEOUT_MS = 7_000;
    On Vercel (datacenter IP) IOS/ANDROID without visitorData returned
    LOGIN_REQUIRED for every song, hence visitorData first + VR first. */
 const STREAM_CLIENTS = {
+  // VISIONOS (Apple Vision Pro) 1.02: direct unsigned URLs, no poToken,
+  // no JS player — yt-dlp's anonymous default since 2026-08 after
+  // ANDROID_VR was shut down. Verified from VM 2026-12-27 on 3 catalog
+  // songs (OK + itag 140 + Range 206); datacenter behaviour is the open
+  // question this ordering tests. Needs matching client headers.
+  visionos: {
+    client: {
+      clientName: 'VISIONOS', clientVersion: '1.02', deviceMake: 'Apple',
+      deviceModel: 'RealityDevice17,1', osName: 'visionOS',
+      osVersion: '26.5.23O471', hl: 'en', gl: 'US',
+    },
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+    clientId: '101',
+  },
   vr: {
     client: {
       clientName: 'ANDROID_VR', clientVersion: '1.65.10', deviceMake: 'Oculus',
@@ -761,7 +775,7 @@ async function getVisitorData(force = false) {
 
 /* One player attempt. Resolves the stream object, rejects with a short
    status string (never the stream URL) for the final 502 message. */
-async function tryStreamClient(videoId, { client, ua }, visitorData) {
+async function tryStreamClient(videoId, { client, ua, clientId }, visitorData) {
   const c = visitorData ? { ...client, visitorData } : client;
   let res;
   try {
@@ -772,6 +786,11 @@ async function tryStreamClient(videoId, { client, ua }, visitorData) {
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': ua,
+          ...(clientId ? {
+            'X-YouTube-Client-Name': clientId,
+            'X-YouTube-Client-Version': client.clientVersion,
+            ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+          } : {}),
           Origin: 'https://www.youtube.com',
           Referer: 'https://www.youtube.com/',
         },
@@ -834,6 +853,8 @@ async function fetchStreamUrl(videoId) {
     // VR first (best datacenter track record), then IOS+ANDROID in
     // parallel, then VR once more with a fresh visitorData in case the
     // cached one got flagged. Worst case ~7+7+7s + guide, under 25s.
+    const vis = await attempt(STREAM_CLIENTS.visionos, vd);
+    if (vis) return vis;
     const vr = await attempt(STREAM_CLIENTS.vr, vd);
     if (vr) return vr;
     const pair = await Promise.all([
@@ -845,7 +866,8 @@ async function fetchStreamUrl(videoId) {
     try {
       const fresh = await getVisitorData(true);
       if (fresh && fresh !== vd) {
-        const retry = await attempt(STREAM_CLIENTS.vr, fresh);
+        const retry = await attempt(STREAM_CLIENTS.visionos, fresh)
+          || await attempt(STREAM_CLIENTS.vr, fresh);
         if (retry) return retry;
       }
     } catch { /* keep original statuses */ }

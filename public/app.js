@@ -1056,7 +1056,11 @@ function viewSettings(view) {
         <div class="set-item">
           <div class="set-item-meta">
             <div class="set-item-label">Playback</div>
-            <div class="set-item-desc">For background playback, open the player and tap Widget (Picture-in-Picture) — music keeps playing when you leave Chrome.</div>
+            <div class="set-item-desc">Background keeps music playing when you leave Chrome or lock the screen. Video uses the YouTube player with Picture-in-Picture.</div>
+          </div>
+          <div class="seg" role="group" aria-label="Playback">
+            ${segBtn('set-playmode', 'audio', 'Background', playMode() === 'audio')}
+            ${segBtn('set-playmode', 'video', 'Video', playMode() === 'video')}
           </div>
         </div>
       </section>
@@ -1271,7 +1275,7 @@ const Player = {
   pipResumeTries: 0, // capped retries to resume a background-blocked play from the PiP control
   pending: null, // song shown in Now Playing while previous track keeps playing
   loadId: 0,
-  mode: 'video', // mode Latar dinonaktifkan: stream diblokir YouTube dari server; PiP cara latar resmi
+  mode: store.get('play_mode', 'audio') === 'video' ? 'video' : 'audio', // default Latar; fallback iframe bila stream gagal
   engine: 'video', // pemutar yang benar-benar jalan untuk lagu ini (fallback bisa beda)
   audio: null, // elemen <audio> mode latar
   _fallbackFor: null, // videoId yang stream-nya gagal -> iframe untuk lagu itu saja
