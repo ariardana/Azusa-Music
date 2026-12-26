@@ -1,7 +1,6 @@
 /* Azusa Music - backend proxy for YouTube Music API + LRCLIB lyrics */
 const express = require('express');
 const path = require('path');
-const { registerSpotifyRoutes } = require('./spotify');
 
 const app = express();
 app.use(express.json({ limit: '16kb' }));
@@ -952,8 +951,8 @@ app.get('/api/thumb', async (req, res) => {
   }
 });
 
-/* Spotify personal recommendations (cookie stays per-request, never stored) */
-registerSpotifyRoutes(app);
+/* Unknown API paths are a real 404, not the SPA shell. */
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
 app.use((req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
