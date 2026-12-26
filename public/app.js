@@ -1275,7 +1275,7 @@ const Player = {
   pipResumeTries: 0, // capped retries to resume a background-blocked play from the PiP control
   pending: null, // song shown in Now Playing while previous track keeps playing
   loadId: 0,
-  mode: store.get('play_mode', 'audio') === 'video' ? 'video' : 'audio', // default Latar; fallback iframe bila stream gagal
+  mode: store.get('play_mode', 'video') === 'audio' ? 'audio' : 'video', // default Video; Latar opt-in (stream server masih ditolak)
   engine: 'video', // pemutar yang benar-benar jalan untuk lagu ini (fallback bisa beda)
   audio: null, // elemen <audio> mode latar
   _fallbackFor: null, // videoId yang stream-nya gagal -> iframe untuk lagu itu saja
