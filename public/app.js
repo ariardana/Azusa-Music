@@ -123,6 +123,19 @@ const I18N_ID = {
   'Playback speed': 'Kecepatan putar', 'Sleep timer': 'Timer tidur', 'Widget': 'Widget',
   'Floating widget': 'Widget melayang', 'Floating player': 'Pemutar melayang', 'Close widget': 'Tutup widget',
   'Minimize': 'Perkecil', 'Toggle theme': 'Ganti tema', 'Settings': 'Pengaturan',
+  'Account': 'Akun', 'Appearance': 'Tampilan', 'Data': 'Data', 'About': 'Tentang',
+  'Theme': 'Tema', 'Dark': 'Gelap', 'Light': 'Terang', 'Language': 'Bahasa',
+  'Theme colour': 'Warna tema', 'Version': 'Versi',
+  'Clear play history': 'Hapus riwayat putar', 'Play history cleared': 'Riwayat putar dihapus',
+  'Could not clear play history': 'Gagal menghapus riwayat putar',
+  'Sure? Click again to clear': 'Yakin? Klik lagi untuk hapus',
+  'Download a JSON backup of your library, or restore one. Restoring replaces the library on this device and uploads it to your account.':
+    'Unduh cadangan JSON library kamu, atau pulihkan dari file. Memulihkan mengganti library di perangkat ini lalu mengunggahnya ke akunmu.',
+  'Removes your play history and listening stats from this device and your Azusa account. Favorites and playlists stay.':
+    'Menghapus riwayat putar dan statistik dengar dari perangkat ini dan akun Azusa kamu. Favorit dan playlist tetap ada.',
+  'Forked from ramax100/YT-Music-Mod, with thanks.': 'Fork dari ramax100/YT-Music-Mod, terima kasih.',
+  'Your playlists, favorites, history, and settings are stored in your Azusa account (Supabase) and synced across devices.':
+    'Playlist, favorit, riwayat, dan pengaturanmu tersimpan di akun Azusa (Supabase) dan tersinkron antar perangkat.',
   'Add to playlist': 'Tambah ke playlist', 'Add to queue': 'Tambah ke antrean',
   'Remove from playlist': 'Hapus dari playlist', 'Remove from queue': 'Hapus dari antrean',
   'Move up': 'Naikkan', 'Move down': 'Turunkan', 'Sort': 'Urutkan',
@@ -271,12 +284,12 @@ function initI18n() {
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['title', 'placeholder', 'aria-label'] });
 }
 const ACCENTS = [
-  { id: 'green', name: 'Hijau', color: '#1ed760' },
-  { id: 'purple', name: 'Ungu', color: '#a78bfa' },
-  { id: 'pink', name: 'Pink', color: '#f472b6' },
-  { id: 'blue', name: 'Biru', color: '#60a5fa' },
-  { id: 'orange', name: 'Oranye', color: '#fb923c' },
-  { id: 'red', name: 'Merah', color: '#f87171' },
+  { id: 'green', nameEn: 'Green', name: 'Hijau', color: '#1ed760' },
+  { id: 'purple', nameEn: 'Purple', name: 'Ungu', color: '#a78bfa' },
+  { id: 'pink', nameEn: 'Pink', name: 'Pink', color: '#f472b6' },
+  { id: 'blue', nameEn: 'Blue', name: 'Biru', color: '#60a5fa' },
+  { id: 'orange', nameEn: 'Orange', name: 'Oranye', color: '#fb923c' },
+  { id: 'red', nameEn: 'Red', name: 'Merah', color: '#f87171' },
 ];
 function currentAccent() {
   const a = store.get('accent', 'green');
@@ -333,6 +346,12 @@ const Account = (() => {
   function queue(fn) {
     chain = chain.then(fn).catch((e) => console.warn('[akun] sinkron gagal:', e && e.message));
     return chain;
+  }
+  /* Seperti queue, tapi kegagalan diteruskan ke pemanggil (antrean tetap jalan). */
+  function queueOrThrow(fn) {
+    const p = chain.then(fn);
+    chain = p.catch((e) => console.warn('[akun] sinkron gagal:', e && e.message));
+    return p;
   }
   const need = () => { if (!user || !client()) throw new Error('belum login'); };
   const songRow = (s) => ({
@@ -453,6 +472,13 @@ const Account = (() => {
     queue(async () => {
       need();
       await check(sb.from('history').insert(songRow(song)));
+    });
+  }
+  /* Hapus semua baris riwayat user di database (dipakai Pengaturan). */
+  function clearHistory() {
+    return queueOrThrow(async () => {
+      need();
+      await check(sb.from('history').delete().eq('user_id', user.id));
     });
   }
   function syncSettings() {
@@ -779,7 +805,8 @@ const Account = (() => {
   }
   function settingsHTML() {
     if (!user) return `<div class="acc-note">${id() ? 'Belum masuk.' : 'Not signed in.'}</div>`;
-    return `<div class="acc-status"><span class="acc-dot"></span><span>${esc(displayName() || (id() ? 'Pengguna Azusa' : 'Azusa user'))}<br><span class="acc-email">${esc(user.email || '')}</span></span></div>
+    const initial = esc(((displayName() || user.email || 'A').trim()[0] || 'A').toUpperCase());
+    return `<div class="acc-status"><span class="acc-avatar" aria-hidden="true">${initial}</span><span>${esc(displayName() || (id() ? 'Pengguna Azusa' : 'Azusa user'))}<br><span class="acc-email">${esc(user.email || '')}</span></span></div>
       <div class="set-row">
         <input type="text" id="acc-name" maxlength="80" placeholder="${id() ? 'Nama tampilan' : 'Display name'}" value="${esc(displayName())}">
         <button type="button" class="pill-btn" id="acc-save-name">${id() ? 'Simpan nama' : 'Save name'}</button>
@@ -848,38 +875,128 @@ const Account = (() => {
     get user() { return user; },
     syncFav, syncPlaylistCreate, syncPlaylistRename, syncPlaylistDelete,
     syncTrackAdd, syncTrackRemove, syncTrackOrder, syncSaved, syncHistory,
-    syncSettings, pushAllFromCache, settingsHTML, bindSettings,
+    syncSettings, pushAllFromCache, settingsHTML, bindSettings, clearHistory,
   };
 })();
 
-function openSettings() {
-  const modal = $('#modal'), body = $('#modal-body'), actions = $('.modal-actions');
-  $('#modal-title').textContent = LANG === 'id' ? 'Pengaturan' : 'Settings';
-  const id = LANG === 'id';
-  const langBtn = (lid, label) =>
-    `<button type="button" class="pill-btn${LANG === lid ? ' primary' : ''}" data-set-lang="${lid}">${label}</button>`;
-  body.innerHTML = `
-    <div class="set-label">${id ? 'Bahasa' : 'Language'}</div>
-    <div class="set-row">${langBtn('id', 'Indonesia')}${langBtn('en', 'English')}</div>
-    <div class="set-label">${id ? 'Warna tema' : 'Theme colour'}</div>
-    <div class="set-row">${ACCENTS.map((a) =>
-      `<button type="button" class="accent-dot${currentAccent() === a.id ? ' on' : ''}" data-set-accent="${a.id}" title="${a.name}" aria-label="${a.name}" style="background:${a.color}"></button>`).join('')}</div>
-    <div class="set-label">${id ? 'Akun Azusa' : 'Azusa account'}</div>
-    ${Account.settingsHTML()}`;
-  actions.classList.remove('hidden');
-  modal.classList.remove('hidden');
-  body.querySelectorAll('[data-set-lang]').forEach((b) => b.addEventListener('click', () => {
+/* Halaman Pengaturan (#/settings): Akun, Tampilan, Data, Tentang. */
+function viewSettings(view) {
+  const segBtn = (attr, val, label, on) =>
+    `<button type="button" class="${on ? 'on' : ''}" data-${attr}="${val}" aria-pressed="${on}">${label}</button>`;
+  view.innerHTML = `
+    <h1 class="page-title">Settings</h1>
+    <div class="settings-page">
+      <section class="set-card">
+        <h2 class="set-card-title">Account</h2>
+        ${Account.settingsHTML()}
+      </section>
+      <section class="set-card">
+        <h2 class="set-card-title">Appearance</h2>
+        <div class="set-item">
+          <div class="set-item-meta"><div class="set-item-label">Theme</div></div>
+          <div class="seg" role="group" aria-label="Theme">
+            ${segBtn('set-theme', 'dark', 'Dark', currentTheme() === 'dark')}
+            ${segBtn('set-theme', 'light', 'Light', currentTheme() === 'light')}
+          </div>
+        </div>
+        <div class="set-item">
+          <div class="set-item-meta"><div class="set-item-label">Theme colour</div></div>
+          <div class="set-row">${ACCENTS.map((a) => {
+            const nm = LANG === 'id' ? a.name : a.nameEn;
+            return `<button type="button" class="accent-dot${currentAccent() === a.id ? ' on' : ''}" data-set-accent="${a.id}" title="${nm}" aria-label="${nm}" style="background:${a.color}"></button>`;
+          }).join('')}</div>
+        </div>
+        <div class="set-item">
+          <div class="set-item-meta"><div class="set-item-label">Language</div></div>
+          <div class="seg" role="group" aria-label="Language">
+            ${segBtn('set-lang', 'id', 'Indonesia', LANG === 'id')}
+            ${segBtn('set-lang', 'en', 'English', LANG === 'en')}
+          </div>
+        </div>
+      </section>
+      <section class="set-card">
+        <h2 class="set-card-title">Data</h2>
+        <div class="set-item">
+          <div class="set-item-meta">
+            <div class="set-item-label">Backup library</div>
+            <div class="set-item-desc">Download a JSON backup of your library, or restore one. Restoring replaces the library on this device and uploads it to your account.</div>
+          </div>
+          <div class="set-actions">
+            <button type="button" class="pill-btn" id="set-backup">${icon('i-download')}<span>Backup library</span></button>
+            <button type="button" class="pill-btn" id="set-restore">${icon('i-upload')}<span>Restore library</span></button>
+          </div>
+        </div>
+        <div class="set-item">
+          <div class="set-item-meta">
+            <div class="set-item-label">Clear play history</div>
+            <div class="set-item-desc">Removes your play history and listening stats from this device and your Azusa account. Favorites and playlists stay.</div>
+          </div>
+          <div class="set-actions">
+            <button type="button" class="pill-btn danger" id="set-clear-history">Clear play history</button>
+          </div>
+        </div>
+      </section>
+      <section class="set-card">
+        <h2 class="set-card-title">About</h2>
+        <div class="about-head">
+          <img class="about-logo" src="/logo.svg" width="56" height="56" alt="Azusa Music" />
+          <div>
+            <div class="about-name">Azusa Music</div>
+            <div class="about-ver">Version 20261226l</div>
+          </div>
+        </div>
+        <div class="acc-note">Forked from ramax100/YT-Music-Mod, with thanks.</div>
+        <div class="acc-note">Your playlists, favorites, history, and settings are stored in your Azusa account (Supabase) and synced across devices.</div>
+      </section>
+    </div>`;
+  Account.bindSettings(view, () => viewSettings(view));
+  view.querySelectorAll('[data-set-theme]').forEach((b) => b.addEventListener('click', () => {
+    if (b.dataset.setTheme === currentTheme()) return;
+    toggleTheme(); // ganti tema + simpan lokal + sinkron ke akun
+    view.querySelectorAll('[data-set-theme]').forEach((x) => {
+      const on = x.dataset.setTheme === currentTheme();
+      x.classList.toggle('on', on);
+      x.setAttribute('aria-pressed', on);
+    });
+  }));
+  view.querySelectorAll('[data-set-accent]').forEach((b) => b.addEventListener('click', () => {
+    applyAccent(b.dataset.setAccent);
+    Account.syncSettings();
+    view.querySelectorAll('.accent-dot').forEach((d) => d.classList.toggle('on', d === b));
+  }));
+  view.querySelectorAll('[data-set-lang]').forEach((b) => b.addEventListener('click', () => {
     if (b.dataset.setLang === LANG) return;
     store.set('lang', b.dataset.setLang);
     Account.syncSettings();
     location.reload();
   }));
-  body.querySelectorAll('[data-set-accent]').forEach((b) => b.addEventListener('click', () => {
-    applyAccent(b.dataset.setAccent);
-    Account.syncSettings();
-    body.querySelectorAll('.accent-dot').forEach((d) => d.classList.toggle('on', d === b));
-  }));
-  Account.bindSettings(body, openSettings);
+  $('#set-backup', view).addEventListener('click', openBackupForm);
+  $('#set-restore', view).addEventListener('click', openRestoreForm);
+  const clearBtn = $('#set-clear-history', view);
+  clearBtn.addEventListener('click', async () => {
+    if (!clearBtn.dataset.armed) {
+      clearBtn.dataset.armed = '1';
+      clearBtn.textContent = LANG === 'id' ? 'Yakin? Klik lagi untuk hapus' : 'Sure? Click again to clear';
+      setTimeout(() => {
+        if (!clearBtn.isConnected) return;
+        delete clearBtn.dataset.armed;
+        clearBtn.textContent = LANG === 'id' ? 'Hapus riwayat putar' : 'Clear play history';
+      }, 4000);
+      return;
+    }
+    clearBtn.disabled = true;
+    try {
+      await Account.clearHistory(); // hapus baris history di Supabase dulu
+      store.set('hist', []);
+      store.set('stats', {});
+      toast('Play history cleared');
+      viewSettings(view);
+    } catch (e) {
+      console.warn('[pengaturan] hapus riwayat gagal:', e && e.message);
+      toast('Could not clear play history');
+      clearBtn.disabled = false;
+    }
+  });
 }
 const Library = {
   get favorites() { return store.get('fav', []); },
@@ -2248,11 +2365,12 @@ const NAV = [
   { id: 'search', label: 'Search', icon: 'i-search', iconActive: 'i-search', hash: '#/search' },
   { id: 'charts', label: 'Charts', icon: 'i-chart', iconActive: 'i-chart', hash: '#/charts' },
   { id: 'library', label: 'Your Library', icon: 'i-library', iconActive: 'i-library', hash: '#/library' },
+  { id: 'settings', label: 'Settings', icon: 'i-settings', iconActive: 'i-settings', hash: '#/settings' },
 ];
 function renderNav() {
   const html = NAV.map((n) => `<button class="nav-item" data-id="${n.id}" data-ic="${n.icon}" data-ica="${n.iconActive}" onclick="location.hash='${n.hash}'"><svg class="ic"><use href="#${n.icon}"/></svg><span>${n.label}</span></button>`).join('');
   // desktop sidebar: only Home + Search; library lives in its own box
-  $('#nav-desktop').innerHTML = NAV.filter((n) => ['home', 'search', 'charts'].includes(n.id))
+  $('#nav-desktop').innerHTML = NAV.filter((n) => ['home', 'search', 'charts', 'settings'].includes(n.id))
     .map((n) => `<button class="nav-item" data-id="${n.id}" data-ic="${n.icon}" data-ica="${n.iconActive}" onclick="location.hash='${n.hash}'"><svg class="ic"><use href="#${n.icon}"/></svg><span>${n.label}</span></button>`).join('');
   $('#nav-mobile').innerHTML = html;
   renderSidebarLibrary();
@@ -2369,6 +2487,7 @@ async function route() {
     else if (parts[0] === 'search') { setActiveNav('search'); await viewSearch(view, decodeURIComponent(parts[1] || ''), params.get('filter')); }
     else if (parts[0] === 'charts') { setActiveNav('charts'); await viewCharts(view); }
     else if (parts[0] === 'stats') { setActiveNav('library'); viewStats(view); }
+    else if (parts[0] === 'settings') { setActiveNav('settings'); viewSettings(view); }
     else if (parts[0] === 'moods') { setActiveNav('moods'); await viewMoods(view); }
     else if (parts[0] === 'library') { setActiveNav('library'); viewLibrary(view, parts[1] || 'playlists'); }
     else if (parts[0] === 'album' || parts[0] === 'playlist' || parts[0] === 'artist' || parts[0] === 'browse') {
@@ -4309,7 +4428,7 @@ renderNav();
 renderSideQueue();
 updateThemeIcon();
 $('#theme-toggle').addEventListener('click', toggleTheme);
-$('#settings-btn').addEventListener('click', openSettings);
+$('#settings-btn').addEventListener('click', () => go('#/settings'));
 $('#tb-search').addEventListener('click', () => go('#/search'));
 $('#np-sb').classList.toggle('on', Player.sbEnabled);
 updateQualityButton();
