@@ -3,12 +3,15 @@
 <title>Masuk ke Azusa</title>
 <style>body{background:#0a0a0a;color:#fff;font-family:system-ui;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:24px}
 a{display:inline-block;background:#1ed760;color:#000;font-weight:700;font-size:18px;padding:16px 28px;border-radius:999px;text-decoration:none;margin-top:16px}</style>
-</head><body><div><h2>Login berhasil</h2><p>Ketuk tombol di bawah buat kembali ke aplikasi Azusa.</p>
+</head><body><div><h2>Login berhasil</h2><p id="info">Ketuk tombol di bawah buat kembali ke aplikasi Azusa.</p>
 <a id="back" href="#">Buka aplikasi Azusa</a></div>
 <script>
 var params = (location.hash ? location.hash.slice(1) : '') || location.search.slice(1);
 var target = 'intent://auth-callback?' + params +
   '#Intent;scheme=azusa;package=id.web.ariardn.azusa;end';
 document.getElementById('back').href = target;
+document.getElementById('info').textContent = params
+  ? 'Login diterima (' + params.length + ' karakter). Ketuk tombol di bawah buat kembali ke aplikasi Azusa.'
+  : 'Login tidak membawa data. Coba login lagi dari aplikasi.';
 setTimeout(function(){ location.href = target; }, 400);
 </script></body></html>
