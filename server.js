@@ -1,4 +1,4 @@
-/* Azusa Music - backend proxy for YouTube Music Azusa Music API + LRCLIB lyrics */
+/* Azusa Music - backend proxy for YouTube Music API + LRCLIB lyrics */
 const express = require('express');
 const path = require('path');
 
