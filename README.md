@@ -96,6 +96,7 @@ Tanpa login, tersimpan di perangkat ini.
 - Sleep timer
 - Widget mengambang + Picture-in-Picture
 - Mode gelap / terang
+- Bahasa Indonesia / English dan 6 pilihan warna tema (tombol Pengaturan di atas)
 - Nama artis bisa diklik ke halaman artis
 
 ### Pintasan keyboard

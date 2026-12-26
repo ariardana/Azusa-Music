@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="id" data-theme="dark" data-accent="green">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -29,6 +29,10 @@
 try {
   var t = JSON.parse(localStorage.getItem('smw_theme') || '"dark"');
   document.documentElement.setAttribute('data-theme', t === 'light' ? 'light' : 'dark');
+  var a = JSON.parse(localStorage.getItem('smw_accent') || '"green"');
+  if (['green','purple','pink','blue','orange','red'].indexOf(a) >= 0) document.documentElement.setAttribute('data-accent', a);
+  var l = JSON.parse(localStorage.getItem('smw_lang') || '"id"');
+  document.documentElement.lang = l === 'en' ? 'en' : 'id';
 } catch (e) {}
 </script>
 </head>
@@ -43,6 +47,7 @@ try {
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
   <symbol id="i-home" viewBox="0 0 24 24"><path d="M12.5 3.2a1 1 0 0 0-1 0L3.5 7.8a1 1 0 0 0-.5.9V20a1 1 0 0 0 1 1h5.5v-6h5v6H20a1 1 0 0 0 1-1V8.7a1 1 0 0 0-.5-.9l-8-4.6z"/></symbol>
   <symbol id="i-home-o" viewBox="0 0 24 24"><path d="M12 5.1 5 9.2V19h4v-6h6v6h4V9.2l-7-4.1zm-.5-1.9a1 1 0 0 1 1 0l8 4.6a1 1 0 0 1 .5.9V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1V8.7a1 1 0 0 1 .5-.9l8-4.6z"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><path d="M10.5 3a7.5 7.5 0 1 0 4.55 13.46l4.24 4.25 1.42-1.42-4.25-4.24A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z"/></symbol>
   <symbol id="i-library" viewBox="0 0 24 24"><path d="M3 22V2h2v20H3zm5 0V2h2v20H8zm5.13-19.63 6.77 18.33-1.88.7-6.77-18.34 1.88-.7z"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7V4z"/></symbol>
@@ -122,6 +127,9 @@ try {
         <span>What do you want to play?</span>
       </button>
       <div class="tb-actions">
+        <button id="settings-btn" class="tb-btn" title="Settings">
+          <svg class="ic"><use href="#i-settings"/></svg>
+        </button>
         <button id="theme-toggle" class="tb-btn" title="Toggle theme">
           <svg class="ic" id="theme-ic"><use href="#i-sun"/></svg>
         </button>

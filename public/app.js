@@ -24,7 +24,7 @@ const fmtTime = (s) => {
 
 function toast(msg) {
   const t = $('#toast');
-  t.textContent = msg;
+  t.textContent = typeof trText === 'function' ? trText(String(msg)) : msg;
   // optional type for the accent bar colour: 'error' (red) else green
   t.classList.toggle('toast-error', /fail|error|unavailable|can’t|cannot|timed out|bad /i.test(String(msg)));
   t.classList.remove('hidden');
@@ -94,6 +94,219 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('smw_' + k)) ?? d; } catch { return d; } },
   set(k, v) { localStorage.setItem('smw_' + k, JSON.stringify(v)); },
 };
+/* ================= bahasa & warna aksen ================= */
+const I18N_ID = {
+  'Home': 'Beranda', 'Search': 'Cari', 'Charts': 'Tangga Lagu', 'Your Library': 'Library Kamu',
+  'Library': 'Library', 'Queue': 'Antrean', 'Your queue': 'Antrean kamu', 'Now playing': 'Sedang diputar',
+  'Now Playing': 'Sedang Diputar', 'Recently played': 'Baru diputar', 'Jump back in': 'Putar lagi',
+  'Liked Songs': 'Lagu Disukai', 'Liked songs': 'Lagu disukai', 'Your playlists': 'Playlist kamu',
+  'Saved': 'Tersimpan', 'Favorites': 'Favorit', 'History': 'Riwayat', 'Stats': 'Statistik',
+  'Playlists': 'Playlist', 'Playlist': 'Playlist', 'Albums': 'Album', 'Artists': 'Artis', 'Songs': 'Lagu',
+  'Videos': 'Video', 'All': 'Semua', 'Song': 'Lagu', 'Album': 'Album', 'Artist': 'Artis',
+  'What do you want to play?': 'Mau putar apa?', 'Good morning': 'Selamat pagi',
+  'Good afternoon': 'Selamat siang', 'Good evening': 'Selamat malam',
+  'Mix for you': 'Mix buat kamu', 'Top result': 'Hasil teratas', 'Recent searches': 'Pencarian terakhir',
+  'Browse all': 'Jelajahi semua', 'Browse home': 'Ke beranda', 'Browse moods': 'Jelajahi mood',
+  'Go home': 'Ke beranda', 'Go back': 'Kembali', 'Go forward': 'Maju', 'Go to artist': 'Ke halaman artis',
+  'Loading…': 'Memuat…', 'No results': 'Tidak ada hasil', 'Nothing here': 'Tidak ada apa-apa di sini',
+  'Try again': 'Coba lagi', 'Retry': 'Coba lagi', 'Clear': 'Bersihkan', 'Close': 'Tutup',
+  'Cancel': 'Batal', 'Save': 'Simpan', 'Create': 'Buat', 'Delete': 'Hapus', 'Rename': 'Ganti nama',
+  'Remove': 'Hapus', 'Open': 'Buka', 'Start': 'Mulai', 'Import': 'Impor', 'Backup': 'Cadangkan',
+  'Restore': 'Pulihkan', 'Download': 'Unduh', 'Share': 'Bagikan', 'More': 'Lainnya',
+  'Play': 'Putar', 'Play all': 'Putar semua', 'Play next': 'Putar berikutnya', 'Shuffle': 'Acak',
+  'Repeat': 'Ulangi', 'Previous': 'Sebelumnya', 'Next': 'Berikutnya', 'Play/Pause': 'Putar/Jeda',
+  'Favorite': 'Favorit', 'Favorited': 'Difavoritkan', 'Lyrics': 'Lirik', 'Open lyrics': 'Buka lirik',
+  'No lyrics': 'Tidak ada lirik', 'No lyrics yet': 'Belum ada lirik',
+  'No lyrics found for this track': 'Lirik lagu ini tidak ditemukan',
+  'Related': 'Terkait', 'Similar songs': 'Lagu mirip', 'Quality': 'Kualitas',
+  'Playback speed': 'Kecepatan putar', 'Sleep timer': 'Timer tidur', 'Widget': 'Widget',
+  'Floating widget': 'Widget melayang', 'Floating player': 'Pemutar melayang', 'Close widget': 'Tutup widget',
+  'Minimize': 'Perkecil', 'Toggle theme': 'Ganti tema', 'Settings': 'Pengaturan',
+  'Add to playlist': 'Tambah ke playlist', 'Add to queue': 'Tambah ke antrean',
+  'Remove from playlist': 'Hapus dari playlist', 'Remove from queue': 'Hapus dari antrean',
+  'Move up': 'Naikkan', 'Move down': 'Turunkan', 'Sort': 'Urutkan',
+  'New playlist': 'Playlist baru', 'Create playlist': 'Buat playlist', 'Rename playlist': 'Ganti nama playlist',
+  'Delete playlist': 'Hapus playlist', 'Playlist name': 'Nama playlist', 'New playlist name…': 'Nama playlist baru…',
+  'My playlist': 'Playlist saya', 'Find a playlist…': 'Cari playlist…', 'Find songs': 'Cari lagu',
+  'Import from YT Music': 'Impor dari YT Music', 'Import from YouTube Music': 'Impor dari YouTube Music',
+  'Backup library': 'Cadangkan library', 'Restore library': 'Pulihkan library',
+  'Download backup': 'Unduh cadangan', 'Choose file': 'Pilih file',
+  'Open queue': 'Buka antrean', 'Clear your queue': 'Kosongkan antrean',
+  'Open your library': 'Buka library', 'Collapse your library': 'Tutup library',
+  'Expand your library': 'Buka library', 'Queue is empty': 'Antrean kosong',
+  'Nothing queued yet — tap the queue icon on a song, or Play next on Now Playing.':
+    'Belum ada antrean — ketuk ikon antrean di lagu, atau Putar berikutnya di Sedang Diputar.',
+  'Your queue plays first. Radio fills in after.': 'Antrean kamu diputar dulu, lalu dilanjut radio.',
+  'Your queue plays first. Autoplay is off, so playback stops when it ends.':
+    'Antrean kamu diputar dulu. Autoplay mati, jadi putaran berhenti saat antrean habis.',
+  'Title': 'Judul', 'Time': 'Durasi', 'Recents': 'Terakhir', 'Collection': 'Koleksi',
+  'Your library is empty': 'Library kamu kosong',
+  'Like songs, save albums & artists, or open Library to create a playlist':
+    'Sukai lagu, simpan album & artis, atau buka Library untuk membuat playlist',
+  'No liked songs yet': 'Belum ada lagu disukai', 'Tap the heart on any song to save it here.':
+    'Ketuk hati di lagu mana pun untuk menyimpannya di sini.',
+  'Nothing played yet': 'Belum ada yang diputar', 'Songs you play will show up here.':
+    'Lagu yang kamu putar akan muncul di sini.',
+  'Nothing saved yet': 'Belum ada yang tersimpan',
+  'Open any album, playlist or artist and tap Save.': 'Buka album, playlist, atau artis lalu ketuk Simpan.',
+  'No playlists yet': 'Belum ada playlist',
+  'Use New playlist above, or import one from YouTube Music.':
+    'Pakai Playlist baru di atas, atau impor dari YouTube Music.',
+  'This playlist is empty': 'Playlist ini kosong',
+  'Open any song and tap Playlist to add it here.': 'Buka lagu mana pun lalu ketuk Playlist untuk menambahkannya.',
+  'Playlist not found': 'Playlist tidak ditemukan', 'It may have been deleted.': 'Mungkin sudah dihapus.',
+  'Page not found': 'Halaman tidak ditemukan',
+  'That link does not exist or the page was removed.': 'Link itu tidak ada atau halamannya sudah dihapus.',
+  'Failed to load': 'Gagal memuat', 'Something went wrong.': 'Ada yang salah.',
+  'Search failed': 'Pencarian gagal', 'Try again in a moment.': 'Coba lagi sebentar lagi.',
+  'Try a different spelling or another artist, song, or playlist.':
+    'Coba ejaan lain, atau artis, lagu, dan playlist lain.',
+  'No charts right now': 'Belum ada tangga lagu', 'Could not load moods': 'Gagal memuat mood',
+  'Check your connection and try again.': 'Cek koneksi kamu lalu coba lagi.',
+  'This page has no songs or related albums yet.': 'Halaman ini belum punya lagu atau album terkait.',
+  'Listening stats': 'Statistik dengar', 'This device only': 'Hanya di perangkat ini',
+  'Total plays': 'Total putaran', 'Minutes listened': 'Menit didengar', 'Unique songs': 'Lagu unik',
+  'Top artists': 'Artis teratas', 'Most played': 'Paling sering diputar', 'No stats yet': 'Belum ada statistik',
+  'Play some music — totals build up as you listen.': 'Putar musik dulu — statistiknya terkumpul sambil kamu dengar.',
+  'Added to favorites': 'Ditambah ke favorit', 'Removed from favorites': 'Dihapus dari favorit',
+  'Saved to library': 'Disimpan ke library', 'Removed from library': 'Dihapus dari library',
+  'Added to your queue': 'Ditambah ke antrean', 'Already in your queue': 'Sudah ada di antrean',
+  'Playing next': 'Diputar berikutnya', 'Queue cleared': 'Antrean dikosongkan',
+  'Shuffle on': 'Acak nyala', 'Shuffle off': 'Acak mati', 'Repeat off': 'Ulangi mati',
+  'Repeat all': 'Ulangi semua', 'Repeat one': 'Ulangi satu', 'Muted': 'Suara mati', 'Unmuted': 'Suara nyala',
+  'Mute (M)': 'Matikan suara (M)', 'Unmute (M)': 'Nyalakan suara (M)',
+  'Autoplay on': 'Autoplay nyala', 'Autoplay off': 'Autoplay mati',
+  'SponsorBlock on': 'SponsorBlock nyala', 'SponsorBlock off': 'SponsorBlock mati',
+  'SponsorBlock auto-skip': 'SponsorBlock lewati otomatis',
+  'Karaoke mode on': 'Mode karaoke nyala', 'Karaoke mode off': 'Mode karaoke mati',
+  'Karaoke mode — bigger lyrics': 'Mode karaoke — lirik lebih besar',
+  'Karaoke mode on — tap for normal lyrics': 'Mode karaoke nyala — ketuk untuk lirik biasa',
+  'Play a song first': 'Putar lagu dulu', 'Link copied': 'Link disalin',
+  'Track unavailable, skipping…': 'Lagu tidak tersedia, dilewati…',
+  'Already downloading this song…': 'Lagu ini sedang diunduh…', 'Download started': 'Unduhan dimulai',
+  'Download failed — try again later': 'Unduhan gagal — coba lagi nanti',
+  'Download timed out — the converter took too long. Try again.':
+    'Unduhan timeout — konverternya kelamaan. Coba lagi.',
+  'The converter is unavailable right now. Try again later.':
+    'Konverter sedang tidak tersedia. Coba lagi nanti.',
+  'This song can’t be converted right now.': 'Lagu ini belum bisa dikonversi sekarang.',
+  'Resolving link…': 'Memproses link…', 'No tracks found (playlist may be private)':
+    'Tidak ada lagu ditemukan (playlist mungkin privat)',
+  'Backup downloaded': 'Cadangan diunduh', 'Library restored': 'Library dipulihkan',
+  'Backup file is empty or invalid': 'File cadangan kosong atau tidak valid',
+  'Restore failed: could not read file': 'Gagal memulihkan: file tidak bisa dibaca',
+  'Not an Azusa Music backup': 'Bukan file cadangan Azusa Music',
+  'Playlist renamed': 'Nama playlist diganti', 'Playlist deleted': 'Playlist dihapus',
+  'Sleep timer cancelled': 'Timer tidur dibatalkan', 'Sleep timer: paused': 'Timer tidur: jeda',
+  'Cancel timer': 'Batalkan timer', 'Pause playback after the selected time.':
+    'Jeda putaran setelah waktu yang dipilih.',
+  'A timer is already running. Pick a new time to replace it.':
+    'Timer sudah jalan. Pilih waktu baru untuk menggantinya.',
+  'YouTube Music audio': 'Audio YouTube Music', 'YouTube max quality': 'Kualitas maks YouTube',
+  'YouTube Music audio — tap for YouTube max quality': 'Audio YouTube Music — ketuk untuk kualitas maks YouTube',
+  'YouTube max quality — tap for YouTube Music audio': 'Kualitas maks YouTube — ketuk untuk audio YouTube Music',
+  'Quality · Max': 'Kualitas · Maks', 'Quality · YouTube Music': 'Kualitas · YouTube Music',
+  'Widget floating — stays on top': 'Widget melayang — tetap di atas',
+  'Floating widget — drag to move': 'Widget melayang — seret untuk memindah',
+  'Widget on': 'Widget nyala', 'Scroll left': 'Geser kiri', 'Scroll right': 'Geser kanan',
+  'Unknown': 'Tidak diketahui', 'Azusa Music · free web music player': 'Azusa Music · pemutar musik web gratis',
+};
+const I18N_PATTERNS = [
+  [/^(\d+) songs?$/, '$1 lagu'],
+  [/^Playlist · (\d+) songs?$/, 'Playlist · $1 lagu'],
+  [/^(\d+) song(s)? · Local playlist$/, '$1 lagu · Playlist lokal'],
+  [/^Your queue · (\d+)$/, 'Antrean kamu · $1'],
+  [/^Mix for you · based on “(.+)”$/, 'Mix buat kamu · dari “$1”'],
+  [/^Playing from (.+)$/, 'Diputar dari $1'],
+  [/^Added to "(.+)"$/, 'Ditambah ke "$1"'],
+  [/^Removed from "(.+)"$/, 'Dihapus dari "$1"'],
+  [/^Created “(.+)”$/, 'Playlist “$1” dibuat'],
+  [/^Imported "(.+)" \((\d+) songs\)$/, '"$1" diimpor ($2 lagu)'],
+  [/^Import failed: (.+)$/, 'Impor gagal: $1'],
+  [/^Restore failed: (.+)$/, 'Gagal memulihkan: $1'],
+  [/^Sleeping in (\d+) min$/, 'Berhenti dalam $1 menit'],
+  [/^Speed: (.+)×$/, 'Kecepatan: $1×'],
+  [/^Preparing "(.+)" \(320kbps MP3\)…$/, 'Menyiapkan "$1" (MP3 320kbps)…'],
+  [/^Converting "(.+)"… (\d+)%$/, 'Mengonversi "$1"… $2%'],
+  [/^Downloading "(.+)"…$/, 'Mengunduh "$1"…'],
+  [/^SponsorBlock: (\d+) segment\(s\) will be skipped$/, 'SponsorBlock: $1 segmen akan dilewati'],
+  [/^(.+) · (\d+) plays · (\d+) min$/, '$1 · $2 putaran · $3 menit'],
+  [/^No (.+) in your library yet\.$/, 'Belum ada $1 di library kamu.'],
+];
+let LANG = store.get('lang', 'id') === 'en' ? 'en' : 'id';
+function trText(s) {
+  if (LANG !== 'id' || typeof s !== 'string') return s;
+  const t = s.trim();
+  if (I18N_ID[t]) return s.replace(t, I18N_ID[t]);
+  for (const [re, rep] of I18N_PATTERNS) if (re.test(t)) return s.replace(t, t.replace(re, rep));
+  return s;
+}
+const I18N_SKIP = '#np-lyrics, .lyrics-karaoke, #fw-lyric, #mini-title, #mini-artist, #np-title, #np-artist, #fw-title, #fw-artist, .card .t, .track .t, .lr-t, .pl-pick-name, .sr-title, .detail-head h1, script, style';
+function translateNode(root) {
+  if (LANG !== 'id' || !root) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const n of nodes) {
+    if (n.parentElement && n.parentElement.closest(I18N_SKIP)) continue;
+    const out = trText(n.nodeValue);
+    if (out !== n.nodeValue) n.nodeValue = out;
+  }
+  const els = root.querySelectorAll ? root.querySelectorAll('[title], [placeholder], [aria-label]') : [];
+  for (const el of els) for (const a of ['title', 'placeholder', 'aria-label']) {
+    const v = el.getAttribute && el.getAttribute(a);
+    if (v) { const out = trText(v); if (out !== v) el.setAttribute(a, out); }
+  }
+}
+function initI18n() {
+  document.documentElement.lang = LANG;
+  if (LANG !== 'id') return;
+  translateNode(document.body);
+  let queued = false;
+  new MutationObserver(() => {
+    if (queued) return; queued = true;
+    requestAnimationFrame(() => { queued = false; translateNode(document.body); });
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['title', 'placeholder', 'aria-label'] });
+}
+const ACCENTS = [
+  { id: 'green', name: 'Hijau', color: '#1ed760' },
+  { id: 'purple', name: 'Ungu', color: '#a78bfa' },
+  { id: 'pink', name: 'Pink', color: '#f472b6' },
+  { id: 'blue', name: 'Biru', color: '#60a5fa' },
+  { id: 'orange', name: 'Oranye', color: '#fb923c' },
+  { id: 'red', name: 'Merah', color: '#f87171' },
+];
+function currentAccent() {
+  const a = store.get('accent', 'green');
+  return ACCENTS.some((x) => x.id === a) ? a : 'green';
+}
+function applyAccent(id) {
+  document.documentElement.setAttribute('data-accent', id);
+  store.set('accent', id);
+}
+function openSettings() {
+  const modal = $('#modal'), body = $('#modal-body'), actions = $('.modal-actions');
+  $('#modal-title').textContent = LANG === 'id' ? 'Pengaturan' : 'Settings';
+  const langBtn = (id, label) =>
+    `<button type="button" class="pill-btn${LANG === id ? ' primary' : ''}" data-set-lang="${id}">${label}</button>`;
+  body.innerHTML = `
+    <div class="set-label">${LANG === 'id' ? 'Bahasa' : 'Language'}</div>
+    <div class="set-row">${langBtn('id', 'Indonesia')}${langBtn('en', 'English')}</div>
+    <div class="set-label">${LANG === 'id' ? 'Warna tema' : 'Theme colour'}</div>
+    <div class="set-row">${ACCENTS.map((a) =>
+      `<button type="button" class="accent-dot${currentAccent() === a.id ? ' on' : ''}" data-set-accent="${a.id}" title="${a.name}" aria-label="${a.name}" style="background:${a.color}"></button>`).join('')}</div>`;
+  actions.classList.remove('hidden');
+  modal.classList.remove('hidden');
+  body.querySelectorAll('[data-set-lang]').forEach((b) => b.addEventListener('click', () => {
+    if (b.dataset.setLang === LANG) return;
+    store.set('lang', b.dataset.setLang);
+    location.reload();
+  }));
+  body.querySelectorAll('[data-set-accent]').forEach((b) => b.addEventListener('click', () => {
+    applyAccent(b.dataset.setAccent);
+    body.querySelectorAll('.accent-dot').forEach((d) => d.classList.toggle('on', d === b));
+  }));
+}
 const Library = {
   get favorites() { return store.get('fav', []); },
   isFav(id) { return this.favorites.some((s) => s.videoId === id); },
@@ -2063,7 +2276,7 @@ function backupLibrary() {
     saved: Library.saved,
     stats: Library.stats,
     settings: {
-      theme: store.get('theme', 'dark'),
+      theme: store.get('theme', 'dark'), lang: LANG, accent: currentAccent(),
       vol: store.get('vol', 100),
       sb_on: store.get('sb_on', true),
       yt_hq: store.get('yt_hq', false),
@@ -2106,6 +2319,8 @@ function restoreLibrary() {
             document.documentElement.setAttribute('data-theme', d.settings.theme);
             updateThemeIcon();
           }
+          if (d.settings.lang === 'id' || d.settings.lang === 'en') store.set('lang', d.settings.lang);
+          if (ACCENTS.some((a) => a.id === d.settings.accent)) applyAccent(d.settings.accent);
           if (typeof d.settings.vol === 'number') {
             store.set('vol', d.settings.vol);
             if (d.settings.vol > 0) { Player.muted = false; store.set('muted', false); }
@@ -3468,10 +3683,13 @@ if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => setTimeout(hide, 1500));
   setTimeout(hide, 2800);
 })();
+applyAccent(currentAccent());
+initI18n();
 renderNav();
 renderSideQueue();
 updateThemeIcon();
 $('#theme-toggle').addEventListener('click', toggleTheme);
+$('#settings-btn').addEventListener('click', openSettings);
 $('#tb-search').addEventListener('click', () => go('#/search'));
 $('#np-sb').classList.toggle('on', Player.sbEnabled);
 updateQualityButton();

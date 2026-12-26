@@ -1568,3 +1568,20 @@ html[data-theme="light"] .modal-card .pl-form-input {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* accent colour themes (Settings) */
+html[data-accent="purple"] { --accent: #8b5cf6; --accent-bright: #a78bfa; }
+html[data-accent="pink"] { --accent: #ec4899; --accent-bright: #f472b6; }
+html[data-accent="blue"] { --accent: #3b82f6; --accent-bright: #60a5fa; }
+html[data-accent="orange"] { --accent: #f97316; --accent-bright: #fb923c; }
+html[data-accent="red"] { --accent: #ef4444; --accent-bright: #f87171; }
+html[data-accent="purple"] .logo-img, html[data-accent="purple"] .splash-logo { filter: hue-rotate(120deg); }
+html[data-accent="pink"] .logo-img, html[data-accent="pink"] .splash-logo { filter: hue-rotate(190deg); }
+html[data-accent="blue"] .logo-img, html[data-accent="blue"] .splash-logo { filter: hue-rotate(75deg); }
+html[data-accent="orange"] .logo-img, html[data-accent="orange"] .splash-logo { filter: hue-rotate(-110deg); }
+html[data-accent="red"] .logo-img, html[data-accent="red"] .splash-logo { filter: hue-rotate(-140deg); }
+.set-label { font-weight: 700; margin: 14px 0 8px; }
+.set-label:first-child { margin-top: 0; }
+.set-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.accent-dot { width: 38px; height: 38px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
+.accent-dot.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--text); }
