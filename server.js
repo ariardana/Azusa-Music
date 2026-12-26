@@ -697,6 +697,99 @@ app.get('/api/sponsorblock', route(async (req, res) => {
   res.json({ segments });
 }));
 
+/* --- background audio stream: direct googlevideo URL for <audio> ---
+   The YouTube IFrame gets paused by Chrome when the app is backgrounded
+   or the screen locks; a plain <audio> element does not. The player
+   endpoint with mobile clients returns adaptiveFormats with direct
+   (unsigned) URLs — verified 2026-12-27: IOS 20.10.4 and ANDROID
+   20.10.38 both return itag 140 (audio/mp4) whose URL answers Range
+   requests with 206. No CORS header is sent, but <audio> playback
+   does not need CORS (only WebAudio/canvas reads do), so the browser
+   plays the URL directly — no proxying through this server.
+   Stream URLs expire after ~6h; cache 45 minutes. Never log the URL. */
+const STREAM_TTL_MS = 45 * 60 * 1000;
+const STREAM_CLIENTS = [
+  {
+    client: {
+      clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82',
+      hl: 'id', gl: 'ID',
+    },
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+  },
+  {
+    client: {
+      clientName: 'ANDROID', clientVersion: '20.10.38', androidSdkVersion: 35,
+      osName: 'Android', osVersion: '15', hl: 'id', gl: 'ID',
+    },
+    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+  },
+];
+
+async function fetchStreamUrl(videoId) {
+  let lastStatus = '';
+  for (const { client, ua } of STREAM_CLIENTS) {
+    const res = await fetchTimeout(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': ua,
+          Origin: 'https://www.youtube.com',
+          Referer: 'https://www.youtube.com/',
+        },
+        body: JSON.stringify({
+          context: { client },
+          videoId,
+          playbackContext: { contentPlaybackContext: { signatureTimestamp: 20000 } },
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+      },
+      YTM_TIMEOUT_MS
+    );
+    if (!res.ok) { lastStatus = `player request failed (${res.status})`; continue; }
+    let d;
+    try {
+      d = await res.json();
+    } catch {
+      lastStatus = 'player returned an invalid response';
+      continue;
+    }
+    const play = d.playabilityStatus || {};
+    const formats = ((d.streamingData || {}).adaptiveFormats || [])
+      .filter((f) => f && f.url && String(f.mimeType || '').startsWith('audio/'));
+    if (play.status !== 'OK' || !formats.length) {
+      lastStatus = `not playable via stream (${play.status || 'no formats'})`;
+      continue;
+    }
+    // Prefer itag 140 (m4a 128kbps, plays everywhere incl. iOS Safari),
+    // then any other mp4 audio, then the best opus/webm.
+    const byBitrate = (a, b) => (b.bitrate || 0) - (a.bitrate || 0);
+    const pick = formats.find((f) => f.itag === 140)
+      || formats.filter((f) => String(f.mimeType).startsWith('audio/mp4')).sort(byBitrate)[0]
+      || formats.sort(byBitrate)[0];
+    const expiresIn = Number((d.streamingData || {}).expiresInSeconds) || 0;
+    return {
+      url: pick.url,
+      mimeType: pick.mimeType,
+      bitrate: pick.bitrate || null,
+      itag: pick.itag || null,
+      durationSeconds: Number((d.videoDetails || {}).lengthSeconds) || null,
+      expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : null,
+    };
+  }
+  throw new HttpError(502, `Audio stream unavailable: ${lastStatus || 'no client worked'}`);
+}
+
+app.get('/api/stream', route(async (req, res) => {
+  const videoId = queryString(req, 'v', { required: true, max: 20, pattern: VIDEO_ID_RE });
+  const data = await cached(`stream_${videoId}`, STREAM_TTL_MS, () => fetchStreamUrl(videoId));
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.json(data);
+}));
+
 /* --- resolve a pasted YouTube / YouTube Music link into an app route --- */
 const RESOLVE_HOSTS = new Set([
   'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be',

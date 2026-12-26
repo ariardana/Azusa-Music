@@ -124,6 +124,12 @@ const I18N_ID = {
   'Floating widget': 'Widget melayang', 'Floating player': 'Pemutar melayang', 'Close widget': 'Tutup widget',
   'Minimize': 'Perkecil', 'Toggle theme': 'Ganti tema', 'Settings': 'Pengaturan',
   'Account': 'Akun', 'Appearance': 'Tampilan', 'Data': 'Data', 'About': 'Tentang',
+  'Playback': 'Pemutaran', 'Background': 'Latar',
+  'Background mode keeps playing when you leave the app or lock the screen, with no video. Video mode uses the YouTube player and pauses in the background.':
+    'Mode Latar tetap jalan saat kamu keluar aplikasi atau layar mati, tanpa video. Mode Video memakai pemutar YouTube dan berhenti di latar.',
+  'Background stream unavailable — playing video instead': 'Stream latar tidak tersedia — diputar lewat video',
+  'Background mode is on — no video or floating widget': 'Mode Latar nyala — tanpa video dan widget melayang',
+  'Tap play to start': 'Ketuk putar untuk mulai',
   'Theme': 'Tema', 'Dark': 'Gelap', 'Light': 'Terang', 'Language': 'Bahasa',
   'Theme colour': 'Warna tema', 'Version': 'Versi',
   'Clear play history': 'Hapus riwayat putar', 'Play history cleared': 'Riwayat putar dihapus',
@@ -226,6 +232,9 @@ const I18N_ID = {
   'Unknown': 'Tidak diketahui', 'Azusa Music · free web music player': 'Azusa Music · pemutar musik web gratis',
 };
 const I18N_PATTERNS = [
+  [/^Good morning, (.+)$/, 'Selamat pagi, $1'],
+  [/^Good afternoon, (.+)$/, 'Selamat siang, $1'],
+  [/^Good evening, (.+)$/, 'Selamat malam, $1'],
   [/^(\d+) songs?$/, '$1 lagu'],
   [/^Playlist · (\d+) songs?$/, 'Playlist · $1 lagu'],
   [/^(\d+) song(s)? · Local playlist$/, '$1 lagu · Playlist lokal'],
@@ -511,6 +520,11 @@ const Account = (() => {
   function resetPlayerUI() {
     try { if (Player.yt && Player.yt.pauseVideo) Player.yt.pauseVideo(); } catch { /* abaikan */ }
     try { if (Player.yt && Player.yt.stopVideo) Player.yt.stopVideo(); } catch { /* abaikan */ }
+    // Mode latar: hentikan <audio> juga, batalkan fetch stream yang jalan.
+    Player.loadId++;
+    try {
+      if (Player.audio) { Player.audio.pause(); Player.audio.removeAttribute('src'); Player.audio.load(); }
+    } catch { /* abaikan */ }
     Player.queue = [];
     Player.index = -1;
     Player.pending = null;
@@ -903,6 +917,13 @@ const Account = (() => {
       || (user && user.user_metadata && (user.user_metadata.display_name || user.user_metadata.full_name))
       || '';
   }
+  /* Nama buat sapaan Beranda: nama tampilan, lalu bagian depan email. */
+  function greetingName() {
+    const n = String(displayName() || '').trim();
+    if (n) return n;
+    const email = String((user && user.email) || '').trim();
+    return email.includes('@') ? email.split('@')[0] : '';
+  }
   function settingsHTML() {
     if (!user) return `<div class="acc-note">${id() ? 'Belum masuk.' : 'Not signed in.'}</div>`;
     const initial = esc(((displayName() || user.email || 'A').trim()[0] || 'A').toUpperCase());
@@ -974,7 +995,7 @@ const Account = (() => {
     get user() { return user; },
     syncFav, syncPlaylistCreate, syncPlaylistRename, syncPlaylistDelete,
     syncTrackAdd, syncTrackRemove, syncTrackOrder, syncSaved, syncHistory,
-    syncSettings, pushAllFromCache, settingsHTML, bindSettings, clearHistory,
+    syncSettings, pushAllFromCache, settingsHTML, bindSettings, clearHistory, displayName, greetingName,
   };
 })();
 
@@ -1014,6 +1035,19 @@ function viewSettings(view) {
         </div>
       </section>
       <section class="set-card">
+        <h2 class="set-card-title">Playback</h2>
+        <div class="set-item">
+          <div class="set-item-meta">
+            <div class="set-item-label">Playback</div>
+            <div class="set-item-desc">Background mode keeps playing when you leave the app or lock the screen, with no video. Video mode uses the YouTube player and pauses in the background.</div>
+          </div>
+          <div class="seg" role="group" aria-label="Playback">
+            ${segBtn('set-playmode', 'video', 'Video', playMode() === 'video')}
+            ${segBtn('set-playmode', 'audio', 'Background', playMode() === 'audio')}
+          </div>
+        </div>
+      </section>
+      <section class="set-card">
         <h2 class="set-card-title">Data</h2>
         <div class="set-item">
           <div class="set-item-meta">
@@ -1041,7 +1075,7 @@ function viewSettings(view) {
           <img class="about-logo" src="/logo.svg" width="56" height="56" alt="Azusa Music" />
           <div>
             <div class="about-name">Azusa Music</div>
-            <div class="about-ver">Version 20261226n</div>
+            <div class="about-ver">Version 20261227c</div>
           </div>
         </div>
         <div class="acc-note">Forked from ramax100/YT-Music-Mod, with thanks.</div>
@@ -1068,6 +1102,14 @@ function viewSettings(view) {
     store.set('lang', b.dataset.setLang);
     Account.syncSettings();
     location.reload();
+  }));
+  view.querySelectorAll('[data-set-playmode]').forEach((b) => b.addEventListener('click', () => {
+    setPlayMode(b.dataset.setPlaymode);
+    view.querySelectorAll('[data-set-playmode]').forEach((x) => {
+      const on = x.dataset.setPlaymode === playMode();
+      x.classList.toggle('on', on);
+      x.setAttribute('aria-pressed', on);
+    });
   }));
   $('#set-backup', view).addEventListener('click', openBackupForm);
   $('#set-restore', view).addEventListener('click', openRestoreForm);
@@ -1216,8 +1258,210 @@ const Player = {
   pipResumeTries: 0, // capped retries to resume a background-blocked play from the PiP control
   pending: null, // song shown in Now Playing while previous track keeps playing
   loadId: 0,
+  mode: store.get('play_mode', 'video') === 'audio' ? 'audio' : 'video', // pilihan user
+  engine: 'video', // pemutar yang benar-benar jalan untuk lagu ini (fallback bisa beda)
+  audio: null, // elemen <audio> mode latar
+  _fallbackFor: null, // videoId yang stream-nya gagal -> iframe untuk lagu itu saja
+  _pendingSeek: 0,
   get current() { return this.queue[this.index] || null; },
 };
+
+/* ================= mode latar (audio stream) =================
+   Mode Video: iframe YouTube (di-pause Chrome saat keluar aplikasi).
+   Mode Latar: <audio> stream langsung dari /api/stream — tetap jalan
+   saat keluar aplikasi / layar mati, tanpa video. Semua kontrol
+   lewat helper eng* di bawah agar dua engine berperilaku sama. */
+function playMode() { return Player.mode === 'audio' ? 'audio' : 'video'; }
+function isBgEngine() { return Player.engine === 'audio'; }
+function syncPlayModeUI() {
+  document.body.classList.toggle('bg-mode', playMode() === 'audio');
+}
+function ensureAudio() {
+  if (Player.audio) return Player.audio;
+  let a = document.getElementById('bg-audio');
+  if (!a) {
+    a = document.createElement('audio');
+    a.id = 'bg-audio';
+    a.preload = 'auto';
+    a.hidden = true;
+    document.body.appendChild(a);
+  }
+  Player.audio = a;
+  a.addEventListener('play', () => {
+    if (!isBgEngine()) return;
+    document.body.classList.remove('paused');
+    if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = 'playing'; } catch {} }
+    renderPlayButtons();
+  });
+  a.addEventListener('pause', () => {
+    if (!isBgEngine()) return;
+    document.body.classList.add('paused');
+    if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = 'paused'; } catch {} }
+    renderPlayButtons();
+  });
+  a.addEventListener('ended', () => {
+    if (!isBgEngine() || Player.cued) return;
+    nextTrack(true);
+  });
+  a.addEventListener('loadedmetadata', () => {
+    if (Player._pendingSeek > 0) {
+      try { a.currentTime = Player._pendingSeek; } catch {}
+      Player._pendingSeek = 0;
+    }
+    maybeRetryLyrics();
+  });
+  a.addEventListener('error', () => {
+    if (!isBgEngine() || !a.getAttribute('src')) return;
+    const s = Player.current;
+    if (!s || a.dataset.vid !== s.videoId) return;
+    if (Player._fallbackFor === s.videoId) return;
+    fallbackToIframe(s, Player.loadId, engTime());
+  });
+  return a;
+}
+function stopAudio() {
+  const a = Player.audio;
+  if (!a) return;
+  try { a.pause(); a.removeAttribute('src'); a.load(); } catch {}
+}
+function engTime() {
+  try {
+    if (isBgEngine()) return (Player.audio && Player.audio.currentTime) || 0;
+    return (Player.yt && Player.yt.getCurrentTime && Player.yt.getCurrentTime()) || 0;
+  } catch { return 0; }
+}
+function engDur() {
+  try {
+    if (isBgEngine()) {
+      const d = Player.audio && Player.audio.duration;
+      return Number.isFinite(d) && d > 0 ? d : 0;
+    }
+    return (Player.yt && Player.yt.getDuration && Player.yt.getDuration()) || 0;
+  } catch { return 0; }
+}
+function engPlaying() {
+  try {
+    if (isBgEngine()) return !!(Player.audio && !Player.audio.paused && !Player.audio.ended);
+    return !!(Player.yt && Player.ready && Player.yt.getPlayerState
+      && typeof YT !== 'undefined' && Player.yt.getPlayerState() === YT.PlayerState.PLAYING);
+  } catch { return false; }
+}
+function engSeek(t) {
+  const target = Math.max(0, Number(t) || 0);
+  try {
+    if (isBgEngine()) {
+      const a = ensureAudio();
+      try { a.currentTime = target; } catch {}
+      if (a.readyState < 1) Player._pendingSeek = target;
+    } else if (Player.yt && Player.ready) Player.yt.seekTo(target, true);
+  } catch {}
+}
+function engPlay() {
+  try {
+    if (isBgEngine()) {
+      const a = ensureAudio();
+      if (!a.getAttribute('src') && Player.current) { startCurrent({ keepHistory: true }); return; }
+      const p = a.play();
+      if (p && p.catch) p.catch(() => {});
+    } else if (Player.yt && Player.ready) Player.yt.playVideo();
+  } catch {}
+}
+function engPause() {
+  try {
+    if (isBgEngine()) { if (Player.audio) Player.audio.pause(); }
+    else if (Player.yt && Player.ready) Player.yt.pauseVideo();
+  } catch {}
+}
+function applyAudioSettings() {
+  const a = ensureAudio();
+  const vol = Player.muted ? 0 : Number(store.get('vol', 100));
+  try { a.volume = Math.max(0, Math.min(1, vol / 100)); } catch {}
+  try { a.playbackRate = Player.speed || 1; } catch {}
+}
+/* Stream gagal: lagu ini saja diputar lewat iframe, lagu berikutnya
+   tetap mencoba mode latar. */
+function fallbackToIframe(song, loadId, startAt = 0) {
+  if (loadId !== Player.loadId) return;
+  if (!Player.current || Player.current.videoId !== song.videoId) return;
+  Player._fallbackFor = song.videoId;
+  Player.engine = 'video';
+  stopAudio();
+  toast('Background stream unavailable — playing video instead');
+  startIframe(song, loadId, startAt, Player.wantPlay);
+}
+async function startAudio(song, loadId, startAt = 0, autoplay = true) {
+  const a = ensureAudio();
+  applyAudioSettings();
+  let data;
+  try {
+    data = await api(`/api/stream?v=${encodeURIComponent(song.videoId)}`);
+  } catch {
+    fallbackToIframe(song, loadId, startAt);
+    return;
+  }
+  if (loadId !== Player.loadId || !Player.current || Player.current.videoId !== song.videoId) return;
+  if (!data || !data.url) { fallbackToIframe(song, loadId, startAt); return; }
+  a.dataset.vid = song.videoId;
+  Player._pendingSeek = startAt > 0 ? startAt : 0;
+  a.src = data.url;
+  applyAudioSettings();
+  if (startAt > 0 && a.readyState >= 1) { try { a.currentTime = startAt; Player._pendingSeek = 0; } catch {} }
+  if (!autoplay) { renderPlayButtons(); return; }
+  try {
+    await a.play();
+  } catch (e) {
+    if (loadId !== Player.loadId) return;
+    if (e && e.name === 'NotAllowedError') {
+      // Autoplay ditolak browser (mis. ganti mode): jangan fallback,
+      // user tinggal ketuk putar.
+      Player.wantPlay = false;
+      document.body.classList.add('paused');
+      renderPlayButtons();
+      toast('Tap play to start');
+    } else {
+      fallbackToIframe(song, loadId, startAt);
+    }
+  }
+}
+function startIframe(song, loadId, startAt = 0, autoplay = true) {
+  const tryPlay = () => {
+    if (loadId !== Player.loadId) return;
+    if (!Player.ready) return setTimeout(tryPlay, 300);
+    Player.pipResumeTries = 0;
+    if (autoplay) {
+      Player.yt.loadVideoById({ videoId: song.videoId, startSeconds: startAt || 0, suggestedQuality: suggestedQuality() });
+      Player.yt.setPlaybackRate(Player.speed);
+      Player.yt.playVideo();
+    } else {
+      Player.yt.cueVideoById({ videoId: song.videoId, startSeconds: startAt || 0, suggestedQuality: suggestedQuality() });
+      Player.yt.setPlaybackRate(Player.speed);
+    }
+    applyPlaybackQuality();
+    setTimeout(applyPlaybackQuality, 400);
+    setTimeout(applyPlaybackQuality, 1600);
+  };
+  tryPlay();
+}
+/* Ganti mode di Pengaturan; lagu yang jalan pindah pemutar di posisi sama. */
+function setPlayMode(mode) {
+  const next = mode === 'audio' ? 'audio' : 'video';
+  if (next === Player.mode) { syncPlayModeUI(); return; }
+  Player.mode = next;
+  store.set('play_mode', next);
+  Player._fallbackFor = null;
+  syncPlayModeUI();
+  updateQualityButton();
+  if (next === 'audio') toast('Background mode is on — no video or floating widget');
+  if (Player.current && !Player.cued) {
+    const pos = engTime();
+    const wasPlaying = engPlaying() || Player.wantPlay;
+    startCurrent({ startAt: pos, autoplay: wasPlaying, keepHistory: true });
+  } else if (Player.current && Player.cued) {
+    Player.engine = next;
+    if (next === 'audio') { try { Player.yt && Player.yt.pauseVideo(); } catch {} }
+    else stopAudio();
+  }
+}
 
 /* Playback uses the official YouTube IFrame.
    Default: YouTube Music audio version (official audio / ATV) at hd720.
@@ -1255,9 +1499,11 @@ function updateQualityButton() {
     ? 'YouTube max quality — tap for YouTube Music audio'
     : 'YouTube Music audio — tap for YouTube max quality';
   document.body.classList.toggle('hq-audio', !!Player.hq);
+  syncPlayModeUI();
   syncNpMore();
 }
 function toggleQuality() {
+  if (playMode() === 'audio') { toast('Background mode is on — no video or floating widget'); return; }
   Player.hq = !Player.hq;
   store.set('yt_hq', Player.hq);
   updateQualityButton();
@@ -1303,6 +1549,7 @@ window.onYouTubeIframeAPIReady = () => {
         } catch {}
       },
       onStateChange: (e) => {
+        if (isBgEngine()) return; // iframe bukan pemutar aktif di mode latar
         if (e.data === YT.PlayerState.ENDED) {
           try {
             const vid = Player.yt.getVideoData && Player.yt.getVideoData().video_id;
@@ -1327,7 +1574,7 @@ window.onYouTubeIframeAPIReady = () => {
         const best = bestQuality();
         if (e.data && qualityRank(e.data) > qualityRank(best)) applyPlaybackQuality();
       },
-      onError: () => { toast('Track unavailable, skipping…'); setTimeout(() => nextTrack(true), 800); },
+      onError: () => { if (isBgEngine()) return; toast('Track unavailable, skipping…'); setTimeout(() => nextTrack(true), 800); },
     },
   });
 };
@@ -1336,6 +1583,7 @@ window.onYouTubeIframeAPIReady = () => {
 function playSong(song, queue = null, index = null, context = '') {
   if (!song || !song.videoId) return;
   song = normalizeSong(song);
+  Player._fallbackFor = null;
   Player.cued = false;
   Player.pending = null;
   Player.context = context || '';
@@ -1431,16 +1679,19 @@ function restoreQueue() {
   Player.pending = null;
   const s = Player.current;
   if (!s) return false;
-  const loadId = ++Player.loadId;
-  const tryCue = () => {
-    if (loadId !== Player.loadId) return;
-    if (!Player.ready) return setTimeout(tryCue, 300);
-    try {
-      Player.yt.cueVideoById({ videoId: s.videoId, suggestedQuality: suggestedQuality() });
-      Player.yt.setPlaybackRate(Player.speed);
-    } catch {}
-  };
-  tryCue();
+  Player.engine = playMode();
+  if (playMode() === 'video') {
+    const loadId = ++Player.loadId;
+    const tryCue = () => {
+      if (loadId !== Player.loadId) return;
+      if (!Player.ready) return setTimeout(tryCue, 300);
+      try {
+        Player.yt.cueVideoById({ videoId: s.videoId, suggestedQuality: suggestedQuality() });
+        Player.yt.setPlaybackRate(Player.speed);
+      } catch {}
+    };
+    tryCue();
+  }
   renderNowPlaying();
   renderQueue();
   updateLikeButtons();
@@ -1474,31 +1725,34 @@ function moveQueued(i, dir) {
   renderQueue();
 }
 
-function startCurrent() {
+function startCurrent(opts = {}) {
+  const startAt = Math.max(0, Number(opts.startAt) || 0);
+  const autoplay = opts.autoplay !== false;
   Player.cued = false;
   Player.pending = null;
   const s = Player.current;
   if (!s) return;
   const loadId = ++Player.loadId;
-  const tryPlay = () => {
-    if (loadId !== Player.loadId) return;
-    if (!Player.ready) return setTimeout(tryPlay, 300);
-    Player.wantPlay = true;
-    Player.pipResumeTries = 0;
-    Player.yt.loadVideoById({ videoId: s.videoId, suggestedQuality: suggestedQuality() });
-    Player.yt.setPlaybackRate(Player.speed);
-    Player.yt.playVideo();
-    applyPlaybackQuality();
-    setTimeout(applyPlaybackQuality, 400);
-    setTimeout(applyPlaybackQuality, 1600);
-  };
-  tryPlay();
-  Library.pushHistory(s);
-  Player.lyrics = { synced: null, plain: null, source: null, lines: [] };
-  Player._lyricsRetried = false;
-  Player._lyricsDur = 0;
-  lastLyricIdx = -1;
-  syncFloatLyric('');
+  Player.wantPlay = autoplay;
+  Player.pipResumeTries = 0;
+  if (playMode() === 'audio' && Player._fallbackFor !== s.videoId) {
+    Player.engine = 'audio';
+    try { if (Player.yt && Player.ready) Player.yt.pauseVideo(); } catch {}
+    document.body.classList.toggle('paused', !autoplay);
+    startAudio(s, loadId, startAt, autoplay);
+  } else {
+    Player.engine = 'video';
+    stopAudio();
+    startIframe(s, loadId, startAt, autoplay);
+  }
+  if (!opts.keepHistory) Library.pushHistory(s);
+  if (!opts.keepHistory) {
+    Player.lyrics = { synced: null, plain: null, source: null, lines: [] };
+    Player._lyricsRetried = false;
+    Player._lyricsDur = 0;
+    lastLyricIdx = -1;
+    syncFloatLyric('');
+  }
   autoOpenNowPlayingDesktop(); // desktop: reveal the side panel when playback starts
   renderNowPlaying();
   renderQueue();
@@ -1522,9 +1776,14 @@ function startCurrent() {
     // can retry a play the browser refuses while the page is hidden.
     setHandler('play', userPlay);
     setHandler('pause', userPause);
+    setHandler('seekto', (d) => { if (d && Number.isFinite(d.seekTime)) engSeek(d.seekTime); });
+    setHandler('seekbackward', (d) => engSeek(engTime() - ((d && d.seekOffset) || 10)));
+    setHandler('seekforward', (d) => engSeek(engTime() + ((d && d.seekOffset) || 10)));
+    setHandler('stop', userPause);
+    try { navigator.mediaSession.playbackState = autoplay ? 'playing' : 'paused'; } catch {}
   }
-  loadLyrics(s);
-  loadSponsorBlock(s.videoId);
+  if (!opts.keepHistory) loadLyrics(s);
+  if (!opts.keepHistory) loadSponsorBlock(s.videoId);
   // refresh related tab lazily
   Player.relatedBrowseId = null; // stale — belongs to the previous song until fetchQueue returns
   Player.lyricsBrowseId = null;
@@ -1572,7 +1831,7 @@ function nextTrack(auto) {
     togglePlay();
     return;
   }
-  if (Player.repeat === 2 && auto) { Player.yt.seekTo(0); Player.yt.playVideo(); return; }
+  if (Player.repeat === 2 && auto) { engSeek(0); engPlay(); return; }
   if (!Player.queue.length) return;
   let ni;
   if (Player.shuffle) {
@@ -1595,21 +1854,22 @@ function nextTrack(auto) {
 }
 function prevTrack() {
   if (Player.cued) { togglePlay(); return; }
-  if (Player.yt && Player.yt.getCurrentTime && Player.yt.getCurrentTime() > 4) { Player.yt.seekTo(0); return; }
+  if (engTime() > 4) { engSeek(0); return; }
   if (Player.index > 0) { Player.index--; startCurrent(); }
-  else if (Player.yt) Player.yt.seekTo(0);
+  else engSeek(0);
 }
 /* Explicit intent. userPlay/userPause record what the user wants so the PiP
    background-resume loop never fights a deliberate pause. */
 function userPlay() {
-  if (!Player.yt || !Player.ready) return;
+  if (!Player.current) return;
+  if (Player.cued) { togglePlay(); return; }
   Player.wantPlay = true;
   Player.pipResumeTries = 0;
-  try { Player.yt.playVideo(); } catch {}
+  engPlay();
 }
 function userPause() {
   Player.wantPlay = false;
-  if (Player.yt && Player.ready) { try { Player.yt.pauseVideo(); } catch {} }
+  engPause();
 }
 function togglePlay() {
   if (!Player.current) return;
@@ -1620,9 +1880,7 @@ function togglePlay() {
     if (!hasRadio) fetchQueue(s);
     return;
   }
-  if (!Player.yt || !Player.ready) return;
-  const st = Player.yt.getPlayerState();
-  if (st === YT.PlayerState.PLAYING) userPause();
+  if (engPlaying()) userPause();
   else userPlay();
 }
 function playPendingSong() {
@@ -1647,14 +1905,22 @@ function toggleNowPlayingPlay() {
 /* progress loop */
 let _lastTick = null;
 setInterval(() => {
-  if (!Player.yt || !Player.ready || !Player.current || !Player.yt.getDuration) return;
-  const cur = Player.yt.getCurrentTime() || 0;
+  if (!Player.current) return;
+  if (!isBgEngine() && (!Player.yt || !Player.ready)) return;
+  const cur = engTime();
   // local scrobble: accumulate listen time while playing
-  const playing = Player.yt.getPlayerState && Player.yt.getPlayerState() === YT.PlayerState.PLAYING;
+  const playing = engPlaying();
   const now = Date.now();
   if (playing && _lastTick) Library.addListenTime(Player.current.videoId, Math.min(2, (now - _lastTick) / 1000));
   _lastTick = now;
-  const dur = Player.yt.getDuration() || 0;
+  const dur = engDur();
+  if ('mediaSession' in navigator && navigator.mediaSession.setPositionState && dur > 0) {
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: dur, position: Math.min(cur, dur), playbackRate: Player.speed || 1,
+      });
+    } catch {}
+  }
   // SponsorBlock auto-skip
   if (playing && Player.sbEnabled && Player.sbSegments.length) {
     const seg = Player.sbSegments.find((g) => cur >= g.start && cur < g.end - 0.3);
@@ -1664,7 +1930,7 @@ setInterval(() => {
       if (dur && seg.end >= dur - 1) {
         nextTrack(true);
       } else {
-        Player.yt.seekTo(seg.end, true);
+        engSeek(seg.end);
         toast(`⏩ Skipped ${seg.category.replace(/_/g, ' ')} (SponsorBlock)`);
       }
     }
@@ -1686,7 +1952,7 @@ setInterval(() => {
 }, 400);
 
 function renderPlayButtons() {
-  const actuallyPlaying = Player.yt && Player.ready && Player.yt.getPlayerState && Player.yt.getPlayerState() === YT.PlayerState.PLAYING;
+  const actuallyPlaying = engPlaying();
   const preview = isPreviewing();
   $('#mini-play').innerHTML = icon(actuallyPlaying ? 'i-pause' : 'i-play');
   $('#np-play').innerHTML = icon(!preview && actuallyPlaying ? 'i-pause' : 'i-play');
@@ -1717,6 +1983,7 @@ function cycleSpeed() {
   const i = SPEEDS.indexOf(Player.speed);
   Player.speed = SPEEDS[(i + 1) % SPEEDS.length];
   if (Player.yt && Player.ready) Player.yt.setPlaybackRate(Player.speed);
+  if (Player.audio) { try { Player.audio.playbackRate = Player.speed; } catch {} }
   $('#np-speed span').textContent = Player.speed + '×';
   persistQueue();
   toast(`Speed: ${Player.speed}×`);
@@ -1752,10 +2019,7 @@ let lyricsReqId = 0; // guard against out-of-order responses on fast skips
 async function loadLyrics(song, { silent = false } = {}) {
   if (!song) return;
   const myReq = ++lyricsReqId;
-  const durationSec = (() => {
-    if (Player.yt && Player.ready && Player.yt.getDuration) return Math.round(Player.yt.getDuration() || 0);
-    return 0;
-  })();
+  const durationSec = Math.round(engDur() || 0);
   Player._lyricsDur = durationSec;
   const artist = [song.artist, song.artists && song.artists[0] && song.artists[0].name, song.subtitle]
     .map((x) => String(x || '').split('•')[0].replace(/\s*-\s*topic$/i, '').trim())
@@ -1780,8 +2044,8 @@ async function loadLyrics(song, { silent = false } = {}) {
    or when the first attempt found nothing */
 function maybeRetryLyrics() {
   const s = Player.current;
-  if (!s || !Player.yt || !Player.ready || !Player.yt.getDuration) return;
-  const dur = Math.round(Player.yt.getDuration() || 0);
+  if (!s) return;
+  const dur = Math.round(engDur() || 0);
   if (!dur) return;
   const noLyrics = !Player.lyrics.synced && !Player.lyrics.plain;
   const durChanged = Math.abs(dur - (Player._lyricsDur || 0)) > 2;
@@ -1806,7 +2070,7 @@ function renderLyrics() {
   const L = Player.lyrics;
   if (L.lines.length) {
     c.innerHTML = L.lines.map((l, i) => `<div class="lyric-line" data-i="${i}" data-t="${l.t}">${esc(l.text) || '♪'}</div>`).join('');
-    $$('.lyric-line', c).forEach((el) => el.addEventListener('click', () => { Player.yt.seekTo(parseFloat(el.dataset.t)); Player.yt.playVideo(); }));
+    $$('.lyric-line', c).forEach((el) => el.addEventListener('click', () => { engSeek(parseFloat(el.dataset.t)); userPlay(); }));
   } else if (L.plain) {
     c.innerHTML = `<div class="lyric-plain">${esc(L.plain)}</div>`;
   } else {
@@ -2626,7 +2890,9 @@ async function viewHome(view) {
   const pls = Library.playlists.filter((p) => p.tracks && p.tracks.length);
   const saved = Library.saved.slice(0, 12);
   const dateLine = now.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long' });
-  let html = `<div class="hello-row"><div><div class="greeting">${esc(dateLine)}</div><h1 class="page-title">${greet}</h1></div></div>`;
+  const greetName = (typeof Account !== 'undefined' && Account.greetingName) ? Account.greetingName() : '';
+  const greetLine = greetName ? `${greet}, ${greetName}` : greet;
+  let html = `<div class="hello-row"><div><div class="greeting">${esc(dateLine)}</div><h1 class="page-title">${esc(greetLine)}</h1></div></div>`;
   html += `<div id="because-slot"></div>`;
   if (hist.length) {
     // simple track rows (thumbnail + title + artist), no duration
@@ -3495,7 +3761,7 @@ function openSleepTimer() {
     $('#np-sleep') && $('#np-sleep').classList.remove('on');
     if (m > 0) {
       Player.sleepTimer = setTimeout(() => {
-        Player.yt && Player.yt.pauseVideo();
+        userPause();
         Player.sleepTimer = null;
         $('#np-sleep') && $('#np-sleep').classList.remove('on');
         toast('Sleep timer: paused');
@@ -3765,6 +4031,7 @@ function volumeIconId(vol, muted) {
 function applyVolumeUI() {
   const vol = Player.muted ? 0 : Number(store.get('vol', 100));
   if (Player.yt && Player.ready) { try { Player.yt.setVolume(vol); } catch {} }
+  if (Player.audio) { try { Player.audio.volume = Math.max(0, Math.min(1, vol / 100)); } catch {} }
   const mv = $('#mini-volume'); if (mv) mv.value = vol;
   const nv = $('#np-volume'); if (nv) nv.value = vol;
   const icId = volumeIconId(Number(store.get('vol', 100)), Player.muted);
@@ -3803,11 +4070,11 @@ $('#mini-volume').addEventListener('input', (e) => onVolumeInput(e.target.value)
 $('#mini-mute').addEventListener('click', (e) => { e.stopPropagation(); toggleMute(); });
 /* click-to-seek on the bar */
 $('#mini-bar').addEventListener('click', (e) => {
-  if (Player.cued || !Player.yt || !Player.ready) return;
+  if (Player.cued) return;
   const r = e.currentTarget.getBoundingClientRect();
   const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-  const dur = Player.yt.getDuration() || 0;
-  if (dur) Player.yt.seekTo(frac * dur, true);
+  const dur = engDur();
+  if (dur) engSeek(frac * dur);
 });
 $('#np-close').addEventListener('click', closeNowPlaying);
 $('#np-play').addEventListener('click', toggleNowPlayingPlay);
@@ -3872,9 +4139,9 @@ const range = $('#np-range');
 range.addEventListener('input', () => { seekDragging = true; });
 range.addEventListener('change', () => {
   seekDragging = false;
-  if (isPreviewing() || !Player.yt || !Player.ready) return;
-  const dur = Player.yt.getDuration() || 0;
-  Player.yt.seekTo((range.value / 1000) * dur, true);
+  if (isPreviewing()) return;
+  const dur = engDur();
+  if (dur) engSeek((range.value / 1000) * dur);
 });
 
 function switchNPTab(name) {
@@ -4006,7 +4273,7 @@ function widgetDocs() {
 }
 function syncFloatWidget() {
   const s = Player.current;
-  const playing = Player.yt && Player.ready && Player.yt.getPlayerState && Player.yt.getPlayerState() === YT.PlayerState.PLAYING;
+  const playing = engPlaying();
   const ic = icon(playing ? 'i-pause' : 'i-play');
   for (const doc of widgetDocs()) {
     const art = doc.getElementById('fw-art');
@@ -4052,11 +4319,10 @@ function bindFloatWidget(rootDoc) {
   });
   root.querySelector('#fw-bar')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (!Player.yt || !Player.ready) return;
     const r = e.currentTarget.getBoundingClientRect();
     const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-    const dur = Player.yt.getDuration() || 0;
-    if (dur) Player.yt.seekTo(frac * dur, true);
+    const dur = engDur();
+    if (dur) engSeek(frac * dur);
   });
   root.querySelector('#fw-art')?.addEventListener('dblclick', () => {
     closeNowPlaying();
@@ -4231,7 +4497,7 @@ function currentLyricText() {
   if (!L) return '';
   if (L.lines && L.lines.length) {
     let cur = 0;
-    try { cur = (Player.yt && Player.yt.getCurrentTime && Player.yt.getCurrentTime()) || 0; } catch {}
+    cur = engTime();
     let idx = -1;
     for (let i = 0; i < L.lines.length; i++) {
       if (cur >= L.lines[i].t - 0.2) idx = i;
@@ -4261,7 +4527,7 @@ function currentLyricIndex() {
   const L = Player.lyrics;
   if (!L || !L.lines || !L.lines.length) return -1;
   let cur = 0;
-  try { cur = (Player.yt && Player.yt.getCurrentTime && Player.yt.getCurrentTime()) || 0; } catch {}
+  cur = engTime();
   let idx = -1;
   for (let i = 0; i < L.lines.length; i++) {
     if (cur >= L.lines[i].t - 0.2) idx = i;
@@ -4307,8 +4573,8 @@ function drawPipFrame() {
   let idx = currentLyricIndex();
   if (idx < 0) {
     try {
-      const dur = Player.yt && Player.yt.getDuration && Player.yt.getDuration();
-      const cur = Player.yt && Player.yt.getCurrentTime && Player.yt.getCurrentTime();
+      const dur = engDur();
+      const cur = engTime();
       idx = dur ? Math.min(lines.length - 1, Math.floor((cur / dur) * lines.length)) : 0;
     } catch { idx = 0; }
   }
@@ -4370,6 +4636,7 @@ async function startSystemPip() {
 }
 
 async function openFloatWidget() {
+  if (playMode() === 'audio') { toast('Background mode is on — no video or floating widget'); return; }
   if (!Player.current) { toast('Play a song first'); return; }
   if (Player._floatBusy) return; // already opening; ignore repeated taps
   Player._floatBusy = true;
@@ -4451,10 +4718,9 @@ function isSystemPipActive(video) {
 }
 function syncPipVideo() {
   const video = $('#pip-video');
-  if (!isSystemPipActive(video) || !Player.yt || !Player.ready || !Player.yt.getPlayerState) return;
-  const st = Player.yt.getPlayerState();
-  if (st === YT.PlayerState.PLAYING && video.paused) video.play().catch(() => {});
-  else if (st === YT.PlayerState.PAUSED && !video.paused) video.pause();
+  if (!isSystemPipActive(video)) return;
+  if (engPlaying() && video.paused) video.play().catch(() => {});
+  else if (!engPlaying() && !video.paused) video.pause();
 }
 (() => {
   const video = $('#pip-video');
@@ -4465,11 +4731,11 @@ function syncPipVideo() {
   // the video, and that must NOT pause the music. userPlay/userPause are
   // idempotent, so firing alongside the Media Session handlers is harmless.
   video.addEventListener('play', () => {
-    if (!isSystemPipActive(video) || video.paused || !Player.yt || !Player.ready) return;
+    if (!isSystemPipActive(video) || video.paused) return;
     userPlay();
   });
   video.addEventListener('pause', () => setTimeout(() => {
-    if (!isSystemPipActive(video) || !video.paused || !Player.yt || !Player.ready) return;
+    if (!isSystemPipActive(video) || !video.paused) return;
     userPause();
   }, 300));
   video.addEventListener('leavepictureinpicture', onPopupClosed);
@@ -4485,6 +4751,7 @@ function syncPipVideo() {
    deliberate pause clears wantPlay, so we never override the user. */
 const PIP_RESUME_MAX = 20; // ~24s of retries at the 1.2s interval before giving up
 function tryPipResume() {
+  if (isBgEngine()) return; // <audio> tidak di-pause browser di latar
   if (!Player.floatOn || !Player.wantPlay) return;
   if (!Player.yt || !Player.ready) return;
   const st = Player.yt.getPlayerState && Player.yt.getPlayerState();

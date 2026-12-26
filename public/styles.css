@@ -1727,3 +1727,53 @@ body.auth-on #nav-mobile, body.auth-on #miniplayer, body.auth-on #nowplaying { d
   .set-card { padding: 16px; }
   .set-item { align-items: flex-start; }
 }
+
+/* Mode latar (audio stream): tidak ada video, jadi kualitas & widget
+   melayang/PiP disembunyikan. */
+body.bg-mode #np-quality,
+body.bg-mode #np-float,
+body.bg-mode #mini-float { display: none !important; }
+
+/* Miniplayer mobile ala Spotify: kartu melayang membulat di atas nav,
+   cover kiri, judul+artis ellipsis, suka + play kanan, progress tipis
+   di tepi bawah kartu. Latar mengikuti aksen cover yang dicampur
+   --elevated agar teks var(--text) tetap kontras di tema terang+gelap. */
+@media (max-width: 860px) {
+  #miniplayer {
+    left: 8px; right: 8px;
+    bottom: calc(var(--navm-h) + env(safe-area-inset-bottom) + 8px);
+    height: 60px; padding: 0 6px 0 8px; gap: 4px;
+    border-radius: 12px;
+    background: color-mix(in srgb, rgb(var(--player-accent, 90, 90, 90)) 42%, var(--elevated));
+    color: var(--text);
+    border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+    overflow: hidden;
+  }
+  .pb-left { flex: 1; min-width: 0; gap: 10px; }
+  #mini-art { width: 44px; height: 44px; border-radius: 6px; flex-shrink: 0; }
+  .mini-meta { flex: 1; min-width: 0; }
+  #mini-title {
+    font-size: 13.5px; font-weight: 700; line-height: 1.25;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #mini-artist {
+    font-size: 12px; line-height: 1.25; margin-top: 1px;
+    color: inherit; opacity: 0.72;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #miniplayer .icon-btn { color: inherit; opacity: 0.88; min-width: 40px; min-height: 44px; }
+  #miniplayer .icon-btn.liked { color: var(--accent-bright); opacity: 1; }
+  #mini-float, #mini-queue-m, #mini-prev { display: none; }
+  .pb-center { flex-shrink: 0; }
+  .pb-buttons { gap: 2px; }
+  #miniplayer .play-circle {
+    width: 44px; height: 44px; background: transparent; color: inherit;
+  }
+  #miniplayer .play-circle .ic { width: 24px; height: 24px; }
+  #mini-next { min-width: 36px; }
+  .pb-seek { left: 12px; right: 12px; bottom: 4px; }
+  .pb-bar { height: 2.5px; background: color-mix(in srgb, var(--text) 22%, transparent); }
+  #mini-progress-fill { background: var(--text); }
+  .pb-knob { display: none; }
+}
