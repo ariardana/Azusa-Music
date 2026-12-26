@@ -11,8 +11,8 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
-    "express": "^5.2.1",
     "bgutils-js": "^4.0.3",
-    "jsdom": "^31.3.0"
+    "express": "^5.2.1",
+    "jsdom": "24.1.3"
   }
 }
