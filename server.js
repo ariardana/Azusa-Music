@@ -1018,7 +1018,10 @@ app.get('/api/stream', route(async (req, res) => {
   const videoId = queryString(req, 'v', { required: true, max: 20, pattern: VIDEO_ID_RE });
   // poToken dari browser user; format websafe base64, jangan pernah di-log.
   const potRaw = typeof req.query.pot === 'string' ? req.query.pot : '';
-  const clientPot = /^[A-Za-z0-9_-]{20,1024}$/.test(potRaw) ? potRaw : null;
+  // mintAsWebsafeString bgutils menyisakan padding '=' (dan varian '.')
+  // di ujung token; regex lama tanpa '=' menolak token sah diam-diam
+  // sehingga potAttempted=false (screenshot Ari 2026-12-27).
+  const clientPot = /^[A-Za-z0-9_.=-]{20,1024}$/.test(potRaw) ? potRaw : null;
   const data = clientPot
     ? await fetchStreamUrl(videoId, clientPot)
     : await cached(`stream_${videoId}`, STREAM_TTL_MS, () => fetchStreamUrl(videoId));

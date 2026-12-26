@@ -1362,7 +1362,7 @@ function ensureAudio() {
     const s = Player.current;
     if (!s || a.dataset.vid !== s.videoId) return;
     if (Player._fallbackFor === s.videoId) return;
-    setPotDiag('stream-gagal', 'stream audio gagal diputar');
+    setPotDiag('stream', 'stream-gagal', 'stream audio gagal diputar');
     fallbackToIframe(s, Player.loadId, engTime(), 'stream-gagal');
   });
   return a;
@@ -1449,25 +1449,33 @@ function applyAudioSettings() {
 let potDiag = (() => {
   try {
     const d = JSON.parse(localStorage.getItem('smw_pot_diag') || 'null');
-    if (d && typeof d === 'object' && d.code) return d;
+    if (d && typeof d === 'object' && (d.mint || d.stream)) return { mint: d.mint || null, stream: d.stream || null };
+    if (d && typeof d === 'object' && d.code) {
+      // format lama satu-slot: tebak slotnya dari kodenya
+      const slot = d.code.startsWith('mint') ? 'mint' : 'stream';
+      return { mint: slot === 'mint' ? d : null, stream: slot === 'stream' ? d : null };
+    }
   } catch { /* abaikan */ }
-  return { code: 'belum-dicoba', detail: 'belum dicoba', at: 0 };
+  return { mint: null, stream: null };
 })();
-function setPotDiag(code, detail) {
-  potDiag = { code, detail: String(detail || code).slice(0, 160), at: Date.now() };
+function setPotDiag(slot, code, detail, ms) {
+  potDiag[slot] = { code, detail: String(detail || code).slice(0, 160),
+    ms: Number.isFinite(ms) ? Math.round(ms) : null, at: Date.now() };
   try { localStorage.setItem('smw_pot_diag', JSON.stringify(potDiag)); } catch { /* abaikan */ }
   const el = document.getElementById('set-pot-diag');
   if (el) el.textContent = potDiagText();
 }
 function potDiagText() {
   const label = LANG === 'id' ? 'Token latar' : 'Background token';
-  return `${label}: ${potDiag.detail} (${potDiag.code})`;
+  const part = (d) => d ? `${d.detail}${d.ms != null ? `, ${d.ms} ms` : ''} (${d.code})` : null;
+  const parts = [part(potDiag.mint), part(potDiag.stream)].filter(Boolean);
+  return `${label}: ${parts.length ? parts.join('; ') : 'belum dicoba'}`;
 }
 
 /* Stream gagal: lagu ini saja diputar lewat iframe, lagu berikutnya
    tetap mencoba mode latar. Kode diagnostik ikut di toast. */
 function fallbackToIframe(song, loadId, startAt = 0, code) {
-  const diagCode = code || potDiag.code || 'stream-gagal';
+  const diagCode = code || (potDiag.stream && potDiag.stream.code) || 'stream-gagal';
   if (loadId !== Player.loadId) return;
   if (!Player.current || Player.current.videoId !== song.videoId) return;
   Player._fallbackFor = song.videoId;
@@ -1488,7 +1496,7 @@ function fallbackToIframe(song, loadId, startAt = 0, code) {
    di-cache di memori 6 jam; gagal mint -> stream tanpa token. */
 const POT_CDN = 'https://cdn.jsdelivr.net/npm/bgutils-js@4.0.3/dist/exports/';
 const POT_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
-let potMinter = null, potMinterAt = 0, potMintInFlight = null;
+let potMinter = null, potMinterAt = 0, potMintInFlight = null, potProgressShown = false;
 async function createBrowserMinter() {
   const [{ BotGuardClient, getChallenge }, { WebPoMinter }, { GOOG_API_KEY }] = await Promise.all([
     import(POT_CDN + 'botguard.js'),
@@ -1535,16 +1543,22 @@ function potMintErrorDetail(e) {
   return m.replace(/https?:\/\/\S+/g, '[url]').slice(0, 80);
 }
 async function mintBrowserPoToken(videoId) {
+  const t0 = performance.now();
+  const done = (t) => {
+    if (t) setPotDiag('mint', 'mint-ok', `mint sukses (${String(t).length} karakter)`, performance.now() - t0);
+    else setPotDiag('mint', 'mint-gagal', 'mint gagal: token kosong', performance.now() - t0);
+    return t || null;
+  };
   if (typeof window !== 'undefined' && window.__azusaMintPot) {
-    try {
-      const t = await window.__azusaMintPot(videoId); // hook tes jsdom
-      if (t) setPotDiag('mint-ok', `mint sukses (${String(t).length} karakter)`);
-      else setPotDiag('mint-gagal', 'mint gagal: token kosong');
-      return t || null;
-    } catch (e) {
-      setPotDiag('mint-gagal', `mint gagal: ${potMintErrorDetail(e)}`);
+    try { return done(await window.__azusaMintPot(videoId)); } // hook tes jsdom
+    catch (e) {
+      setPotDiag('mint', 'mint-gagal', `mint gagal: ${potMintErrorDetail(e)}`, performance.now() - t0);
       return null;
     }
+  }
+  if (!potMinter && !potProgressShown) {
+    potProgressShown = true;
+    toast('Menyiapkan mode latar...');
   }
   const work = (async () => {
     if (!potMinter || Date.now() - potMinterAt > 6 * 60 * 60 * 1000) {
@@ -1557,22 +1571,21 @@ async function mintBrowserPoToken(videoId) {
     }
     return potMinter.mintAsWebsafeString(videoId);
   })();
-  // Jangan tahan pemutaran: mint lambat/gagal -> tanpa token.
+  // Jangan tahan pemutaran selamanya: 20 detik (jaringan HP lambat),
+  // sesudah itu stream jalan tanpa token.
   const TIMEOUT = Symbol('pot-timeout');
   try {
     const t = await Promise.race([
       work,
-      new Promise((resolve) => setTimeout(() => resolve(TIMEOUT), 8000)),
+      new Promise((resolve) => setTimeout(() => resolve(TIMEOUT), 20000)),
     ]);
     if (t === TIMEOUT) {
-      setPotDiag('mint-gagal', 'mint gagal: timeout 8 detik');
+      setPotDiag('mint', 'mint-gagal', 'mint gagal: timeout 20 detik', performance.now() - t0);
       return null;
     }
-    if (t) setPotDiag('mint-ok', `mint sukses (${String(t).length} karakter)`);
-    else setPotDiag('mint-gagal', 'mint gagal: token kosong');
-    return t || null;
+    return done(t);
   } catch (e) {
-    setPotDiag('mint-gagal', `mint gagal: ${potMintErrorDetail(e)}`);
+    setPotDiag('mint', 'mint-gagal', `mint gagal: ${potMintErrorDetail(e)}`, performance.now() - t0);
     return null;
   }
 }
@@ -1586,30 +1599,37 @@ async function startAudio(song, loadId, startAt = 0, autoplay = true) {
       + (pot ? `&pot=${encodeURIComponent(pot)}` : ''));
   } catch (e) {
     let code;
+    const codes = e && e.data && Array.isArray(e.data.codes) && e.data.codes.length
+      ? ` (${e.data.codes.join(', ')})` : '';
     if (!pot) {
-      code = 'mint-gagal'; // mint gagal duluan: itu akar masalahnya, detail sudah tercatat
+      code = 'mint-gagal'; // mint gagal duluan: itu akar masalahnya
+      setPotDiag('stream', (e && e.reason) || 'login-required',
+        `stream ditolak server${codes}`);
+    } else if (e && e.data && e.data.potAttempted === false) {
+      // Token terkirim tapi server tidak mengakuinya (format ditolak):
+      // ini yang terjadi 2026-12-27, padding '=' token kena regex.
+      code = 'pot-format-ditolak';
+      setPotDiag('stream', code, `token terkirim (${pot.length} karakter) tapi tidak diakui server${codes}`);
     } else if (e && e.reason) {
       code = e.reason;
-      const codes = e.data && Array.isArray(e.data.codes) && e.data.codes.length
-        ? ` (${e.data.codes.join(', ')})` : '';
-      setPotDiag(code, code === 'pot-ditolak'
-        ? `mint sukses, token ditolak server${codes}`
+      setPotDiag('stream', code, code === 'pot-ditolak'
+        ? `token ditolak server${codes}`
         : `stream ditolak server${codes}`);
     } else {
       code = 'stream-gagal';
-      setPotDiag(code, 'stream gagal diambil');
+      setPotDiag('stream', code, 'stream gagal diambil');
     }
     fallbackToIframe(song, loadId, startAt, code);
     return;
   }
   if (loadId !== Player.loadId || !Player.current || Player.current.videoId !== song.videoId) return;
   if (!data || !data.url) {
-    setPotDiag('stream-gagal', 'server tidak memberi URL stream');
+    setPotDiag('stream', 'stream-gagal', 'server tidak memberi URL stream');
     fallbackToIframe(song, loadId, startAt, 'stream-gagal');
     return;
   }
-  setPotDiag(pot ? 'mint-ok' : 'stream-ok',
-    pot ? 'mint sukses, stream jalan' : 'stream jalan tanpa token');
+  setPotDiag('stream', 'stream-ok',
+    pot ? 'stream jalan dengan token' : 'stream jalan tanpa token');
   a.dataset.vid = song.videoId;
   Player._pendingSeek = startAt > 0 ? startAt : 0;
   a.src = data.url;
@@ -1628,7 +1648,7 @@ async function startAudio(song, loadId, startAt = 0, autoplay = true) {
       renderPlayButtons();
       toast('Tap play to start');
     } else {
-      setPotDiag('stream-gagal', 'stream audio gagal diputar');
+      setPotDiag('stream', 'stream-gagal', 'stream audio gagal diputar');
       fallbackToIframe(song, loadId, startAt, 'stream-gagal');
     }
   }
