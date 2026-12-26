@@ -2216,8 +2216,22 @@ async function viewHome(view) {
 /* Personal Spotify shelves, loaded async so Home never blocks on them. */
 async function loadSpotifyHome() {
   const slot = $('#spotify-slot');
-  if (!slot || (!spotifyOAuthToken() && !spotifyCreds())) return;
+  if (!slot) return;
   const id = LANG === 'id';
+  if (!spotifyOAuthToken() && !spotifyCreds()) {
+    slot.innerHTML = `<div class="shelf"><div class="shelf-title">${id ? 'Dari Spotify kamu' : 'From your Spotify'}</div>
+      <div class="sp-note">${id
+        ? 'Login Spotify supaya lagu teratas, playlist, dan riwayat putarmu tampil di sini.'
+        : 'Log in with Spotify to see your top songs, playlists, and listening history here.'}
+      <button type="button" class="pill-btn primary" id="sp-home-login">${id ? 'Login Spotify' : 'Log in with Spotify'}</button></div></div>`;
+    const btn = $('#sp-home-login', slot);
+    if (btn) btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try { await startSpotifyLogin(spotifyClientId()); }
+      catch (e) { btn.disabled = false; toast(e.message || 'Login gagal.'); }
+    });
+    return;
+  }
   slot.innerHTML = `<div class="shelf"><div class="shelf-title">${id ? 'Dari Spotify kamu' : 'From your Spotify'}</div>
     <div class="sp-note">${id ? 'Memuat rekomendasi Spotify…' : 'Loading your Spotify recommendations…'}</div></div>`;
   try {
