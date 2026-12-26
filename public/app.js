@@ -421,7 +421,15 @@ async function spotifyWebApi(path, retry = true) {
     if (fresh) return spotifyWebApi(path, false);
   }
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error((d.error && d.error.message) || `Spotify API -> ${r.status}`);
+  if (!r.ok) {
+    const msg = (d.error && (d.error.message || d.error)) || d.message || '';
+    if (r.status === 403) {
+      throw new Error(LANG === 'id'
+        ? 'Spotify menolak (403): aplikasi masih Development Mode. Pemilik aplikasi wajib Spotify Premium dan akun yang login harus ditambahkan di Dashboard → aplikasimu → Settings → User Management.'
+        : 'Spotify refused (403): the app is in Development Mode. The app owner needs Spotify Premium and the logged-in account must be added in Dashboard → your app → Settings → User Management.');
+    }
+    throw new Error(msg || `Spotify API -> ${r.status}`);
+  }
   return d;
 }
 /* Personal shelves from the official Web API. Each shelf fails independently. */
