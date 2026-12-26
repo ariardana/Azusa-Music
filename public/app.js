@@ -301,7 +301,8 @@ const Spotify = (() => {
 
   /* Client ID aplikasi Spotify Developer milik Azusa (identifier
      publik, bukan secret). User boleh menggantinya di Pengaturan. */
-  const DEFAULT_CLIENT_ID = 'e211bd4a61444c97b91ddecd9b570c0a';
+  const DEFAULT_CLIENT_ID = '529069553f374cae9b6595609bca3bb3';
+  const OLD_DEFAULT_CLIENT_ID = 'e211bd4a61444c97b91ddecd9b570c0a';
 
   const KEYS = {
     clientId: 'spotify_client_id', // store key (localStorage smw_*)
@@ -322,7 +323,10 @@ const Spotify = (() => {
 
   /* ---------- state ---------- */
   function clientId() {
-    return String(store.get(KEYS.clientId, '') || '').trim() || DEFAULT_CLIENT_ID;
+    const saved = String(store.get(KEYS.clientId, '') || '').trim();
+    // Client ID bawaan lama yang sempat tersimpan tidak boleh menimpa bawaan baru.
+    if (!saved || saved === OLD_DEFAULT_CLIENT_ID) return DEFAULT_CLIENT_ID;
+    return saved;
   }
   function token() {
     const t = store.get(KEYS.token, null);
