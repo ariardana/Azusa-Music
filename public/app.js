@@ -431,10 +431,11 @@ const Spotify = (() => {
     }
   }
 
-  function forbiddenMessage() {
-    return id()
+  function forbiddenMessage(detail) {
+    const base = id()
       ? 'Spotify menolak (403): aplikasi masih Development Mode. Pemilik aplikasi wajib Spotify Premium; pemilik tidak perlu menambahkan dirinya, tetapi akun lain harus ditambahkan di Dashboard → aplikasi → Settings → User Management.'
       : 'Spotify refused (403): the app is in Development Mode. The app owner needs Spotify Premium; the owner does not need to add themselves, but other accounts must be added in Dashboard → app → Settings → User Management.';
+    return detail ? `${base} (${detail})` : base;
   }
 
   async function apiGet(path, retry = true) {
@@ -453,7 +454,7 @@ const Spotify = (() => {
     }
     const data = await r.json().catch(() => ({}));
     if (!r.ok) {
-      if (r.status === 403) throw new Error(forbiddenMessage());
+      if (r.status === 403) throw new Error(forbiddenMessage((data.error && (data.error.message || data.error)) || data.message || ''));
       const msg = (data.error && (data.error.message || data.error)) || data.message || '';
       throw new Error(msg || `Spotify API -> ${r.status}`);
     }
