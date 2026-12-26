@@ -344,12 +344,20 @@ const Account = (() => {
 
   /* Jalankan operasi sinkron berurutan; kegagalan tidak memutus antrean. */
   function queue(fn) {
-    chain = chain.then(fn).catch((e) => console.warn('[akun] sinkron gagal:', e && e.message));
+    const uid = user && user.id; // operasi ini milik user yang sedang masuk
+    chain = chain.then(() => {
+      if (uid && (!user || user.id !== uid)) return; // sudah ganti akun: buang
+      return fn();
+    }).catch((e) => console.warn('[akun] sinkron gagal:', e && e.message));
     return chain;
   }
   /* Seperti queue, tapi kegagalan diteruskan ke pemanggil (antrean tetap jalan). */
   function queueOrThrow(fn) {
-    const p = chain.then(fn);
+    const uid = user && user.id;
+    const p = chain.then(() => {
+      if (uid && (!user || user.id !== uid)) throw new Error('sesi berganti');
+      return fn();
+    });
     chain = p.catch((e) => console.warn('[akun] sinkron gagal:', e && e.message));
     return p;
   }
@@ -492,8 +500,51 @@ const Account = (() => {
     queue(async () => { need(); await check(sb.from('settings').upsert(row, { onConflict: 'user_id' })); });
   }
 
+  /* ---------- pemilik cache lokal ----------
+     Cache smw_* adalah cermin library SATU akun; smw_cache_owner
+     mencatat uid pemiliknya. Tanpa tanda ini, data akun A terbaca
+     sebagai "data lokal lama" lalu terunggah ke akun B saat ganti
+     akun. Migrasi hanya untuk warisan pra-akun (belum ada owner). */
+  const cacheOwner = () => store.get('cache_owner', null);
+
+  /* Kosongkan tampilan player/antrean (cache persisten tidak disentuh). */
+  function resetPlayerUI() {
+    try { if (Player.yt && Player.yt.pauseVideo) Player.yt.pauseVideo(); } catch { /* abaikan */ }
+    try { if (Player.yt && Player.yt.stopVideo) Player.yt.stopVideo(); } catch { /* abaikan */ }
+    Player.queue = [];
+    Player.index = -1;
+    Player.pending = null;
+    Player.cued = false;
+    Player.wantPlay = false;
+    Player.context = '';
+    Player.lyrics = { synced: null, plain: null, source: null, lines: [] };
+    Player.lyricsBrowseId = null;
+    Player.relatedBrowseId = null;
+    Player.sbSegments = [];
+    if (Player.sleepTimer) { clearTimeout(Player.sleepTimer); Player.sleepTimer = null; }
+    const mini = $('#miniplayer');
+    if (mini) mini.classList.add('hidden');
+    document.body.classList.remove('has-player', 'paused');
+    document.title = 'Azusa Music';
+    const sideQ = $('#side-queue'); if (sideQ) sideQ.innerHTML = '';
+    const qList = $('#queue-list'); if (qList) qList.innerHTML = '';
+    if ('mediaSession' in navigator) {
+      try { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; } catch { /* abaikan */ }
+    }
+    renderNowPlaying();
+    updateLikeButtons();
+  }
+
+  /* Buang seluruh cache library + antrean persisten (ganti akun/hapus akun). */
+  function clearLibraryCache() {
+    ['fav', 'pls', 'sav', 'hist', 'stats', 'qstate'].forEach((k) => localStorage.removeItem('smw_' + k));
+    resetPlayerUI();
+    renderSidebarLibrary();
+  }
+
   /* ---------- migrasi data lokal lama (sekali) ---------- */
   async function migrateLocal() {
+    if (cacheOwner()) return; // cache sudah milik akun tertentu: bukan warisan
     const flag = 'migrated_' + user.id;
     if (store.get(flag, false)) return;
     const fav = store.get('fav', []);
@@ -579,7 +630,7 @@ const Account = (() => {
     store.set('hist', histCache.slice(0, 100));
     // statistik: hitung ulang jumlah putar dari riwayat database,
     // detik dengar lokal dipertahankan
-    const stats = store.get('stats', {});
+    const stats = cacheOwner() === user.id ? store.get('stats', {}) : {};
     (hist || []).forEach((h) => {
       if (!stats[h.video_id]) stats[h.video_id] = { title: h.title, artist: h.artist || '', thumbnail: h.thumbnail, plays: 0, secs: 0, last: 0 };
       stats[h.video_id]._dbPlays = (stats[h.video_id]._dbPlays || 0) + 1;
@@ -749,17 +800,31 @@ const Account = (() => {
     if (entering) return entering;
     entering = (async () => {
       user = session.user;
+      const uid = user.id;
       hideAuth();
       try {
-        await migrateLocal();
+        const owner = cacheOwner();
+        if (owner && owner !== uid) {
+          // Ganti akun: cache akun lama dibuang, TIDAK dimigrasi ke akun ini.
+          clearLibraryCache();
+          localStorage.removeItem('smw_cache_owner');
+        } else {
+          await migrateLocal(); // hanya jalan untuk warisan pra-akun
+          if (!user || user.id !== uid) return;
+          store.set('cache_owner', uid);
+        }
         await loadRemote();
+        if (!user || user.id !== uid) return;
+        store.set('cache_owner', uid);
       } catch (e) {
         console.warn('[akun] muat data gagal:', e && e.message);
         toast(id() ? 'Gagal memuat data akun, menampilkan salinan lokal' : 'Could not load account data, showing local copy');
       }
-      enteredFor = user.id;
+      if (!user || user.id !== uid) return;
+      enteredFor = uid;
       renderSidebarLibrary();
       updateLikeButtons();
+      if (!Player.queue.length) restoreQueue(); // antrean akun ini (sudah bersih bila ganti akun)
       route();
     })();
     try { await entering; } finally { entering = null; }
@@ -769,10 +834,14 @@ const Account = (() => {
     user = null;
     profile = null;
     enteredFor = null;
-    try { if (Player.yt && Player.yt.pauseVideo) Player.yt.pauseVideo(); } catch { /* abaikan */ }
+    // Lagu akun lama tidak boleh tertinggal di miniplayer/antrean.
+    // Cache + smw_cache_owner + qstate sengaja dipertahankan: login lagi
+    // akun yang sama langsung pulih; akun berbeda dibersihkan di enter().
+    resetPlayerUI();
     closeNowPlaying();
     const view = $('#view');
     if (view) view.innerHTML = '';
+    renderSidebarLibrary();
     showAuth();
   }
 
@@ -857,7 +926,8 @@ const Account = (() => {
           await check(sb.from(table).delete().eq('user_id', user.id));
         }
         await check(sb.from('profiles').delete().eq('id', user.id));
-        ['fav', 'pls', 'sav', 'hist', 'stats'].forEach((k) => localStorage.removeItem('smw_' + k));
+        clearLibraryCache();
+        localStorage.removeItem('smw_cache_owner');
         localStorage.removeItem('smw_migrated_' + user.id);
         closeModal();
         toast(id() ? 'Data akunmu sudah dihapus' : 'Your account data was deleted');
@@ -942,7 +1012,7 @@ function viewSettings(view) {
           <img class="about-logo" src="/logo.svg" width="56" height="56" alt="Azusa Music" />
           <div>
             <div class="about-name">Azusa Music</div>
-            <div class="about-ver">Version 20261226l</div>
+            <div class="about-ver">Version 20261226m</div>
           </div>
         </div>
         <div class="acc-note">Forked from ramax100/YT-Music-Mod, with thanks.</div>
@@ -1303,7 +1373,9 @@ function slimSong(s) {
 function persistQueue() {
   try {
     if (!Player.queue.length) {
-      localStorage.removeItem('smw_qstate');
+      // Antrean kosong saat login = memang dikosongkan. Saat keluar,
+      // qstate dipertahankan untuk login ulang akun yang sama.
+      if (Account.user) localStorage.removeItem('smw_qstate');
       return;
     }
     const q = Player.queue.map(slimSong).filter(Boolean).slice(0, 80);
@@ -4465,5 +4537,6 @@ document.addEventListener('error', (e) => {
 }, true);
 window.addEventListener('pagehide', persistQueue);
 document.addEventListener('visibilitychange', () => { if (document.hidden) persistQueue(); });
-restoreQueue();
+/* restoreQueue() dipanggil Account.enter() sesudah login, agar antrean
+   akun lama tidak muncul di layar login / akun berikutnya. */
 Account.boot();
