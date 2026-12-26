@@ -534,6 +534,8 @@ const Account = (() => {
     try {
       if (Player.audio) { Player.audio.pause(); Player.audio.removeAttribute('src'); Player.audio.load(); }
     } catch { /* abaikan */ }
+    try { if (window.AzusaNative) window.AzusaNative.stop(); } catch { /* abaikan */ }
+    Player.nativeState = { vid: null, pos: 0, dur: 0, playing: false, at: 0 };
     Player.queue = [];
     Player.index = -1;
     Player.pending = null;
@@ -1274,6 +1276,7 @@ const Player = {
   audio: null, // elemen <audio> mode latar
   _fallbackFor: null, // videoId yang stream-nya gagal -> iframe untuk lagu itu saja
   _pendingSeek: 0,
+  nativeState: { vid: null, pos: 0, dur: 0, playing: false, at: 0 },
   get current() { return this.queue[this.index] || null; },
 };
 
@@ -1283,9 +1286,18 @@ const Player = {
    saat keluar aplikasi / layar mati, tanpa video. Semua kontrol
    lewat helper eng* di bawah agar dua engine berperilaku sama. */
 function playMode() { return Player.mode === 'audio' ? 'audio' : 'video'; }
-function isBgEngine() { return Player.engine === 'audio'; }
+function nativeAvailable() {
+  return navigator.userAgent.includes('AzusaApp')
+    && typeof window !== 'undefined' && !!window.AzusaNative;
+}
+function isNativeEngine() { return Player.engine === 'native'; }
+function isBgEngine() { return Player.engine === 'audio' || Player.engine === 'native'; }
 function syncPlayModeUI() {
-  document.body.classList.toggle('bg-mode', playMode() === 'audio');
+  document.body.classList.toggle('bg-mode', playMode() === 'audio' || isNativeEngine());
+}
+function stopNative() {
+  try { if (window.AzusaNative) window.AzusaNative.stop(); } catch {}
+  Player.nativeState.playing = false;
 }
 function ensureAudio() {
   if (Player.audio) return Player.audio;
@@ -1337,12 +1349,18 @@ function stopAudio() {
 }
 function engTime() {
   try {
+    if (isNativeEngine()) {
+      const ns = Player.nativeState;
+      const extra = ns.playing ? ((Date.now() - ns.at) / 1000) * (Player.speed || 1) : 0;
+      return Math.max(0, ns.pos + extra);
+    }
     if (isBgEngine()) return (Player.audio && Player.audio.currentTime) || 0;
     return (Player.yt && Player.yt.getCurrentTime && Player.yt.getCurrentTime()) || 0;
   } catch { return 0; }
 }
 function engDur() {
   try {
+    if (isNativeEngine()) return Player.nativeState.dur || 0;
     if (isBgEngine()) {
       const d = Player.audio && Player.audio.duration;
       return Number.isFinite(d) && d > 0 ? d : 0;
@@ -1352,6 +1370,7 @@ function engDur() {
 }
 function engPlaying() {
   try {
+    if (isNativeEngine()) return !!Player.nativeState.playing;
     if (isBgEngine()) return !!(Player.audio && !Player.audio.paused && !Player.audio.ended);
     return !!(Player.yt && Player.ready && Player.yt.getPlayerState
       && typeof YT !== 'undefined' && Player.yt.getPlayerState() === YT.PlayerState.PLAYING);
@@ -1360,7 +1379,11 @@ function engPlaying() {
 function engSeek(t) {
   const target = Math.max(0, Number(t) || 0);
   try {
-    if (isBgEngine()) {
+    if (isNativeEngine()) {
+      Player.nativeState.pos = target;
+      Player.nativeState.at = Date.now();
+      try { window.AzusaNative.seekTo(Math.round(target * 1000)); } catch {}
+    } else if (isBgEngine()) {
       const a = ensureAudio();
       try { a.currentTime = target; } catch {}
       if (a.readyState < 1) Player._pendingSeek = target;
@@ -1369,7 +1392,12 @@ function engSeek(t) {
 }
 function engPlay() {
   try {
-    if (isBgEngine()) {
+    if (isNativeEngine()) {
+      if (!Player.current || Player.nativeState.vid !== Player.current.videoId) {
+        startCurrent({ keepHistory: true }); return;
+      }
+      try { window.AzusaNative.resume(); } catch {}
+    } else if (isBgEngine()) {
       const a = ensureAudio();
       if (!a.getAttribute('src') && Player.current) { startCurrent({ keepHistory: true }); return; }
       const p = a.play();
@@ -1379,7 +1407,8 @@ function engPlay() {
 }
 function engPause() {
   try {
-    if (isBgEngine()) { if (Player.audio) Player.audio.pause(); }
+    if (isNativeEngine()) { try { window.AzusaNative.pause(); } catch {} }
+    else if (isBgEngine()) { if (Player.audio) Player.audio.pause(); }
     else if (Player.yt && Player.ready) Player.yt.pauseVideo();
   } catch {}
 }
@@ -1397,6 +1426,8 @@ function fallbackToIframe(song, loadId, startAt = 0) {
   Player._fallbackFor = song.videoId;
   Player.engine = 'video';
   stopAudio();
+  stopNative();
+  syncPlayModeUI();
   toast('Background stream unavailable — playing video instead');
   startIframe(song, loadId, startAt, Player.wantPlay);
 }
@@ -1434,6 +1465,58 @@ async function startAudio(song, loadId, startAt = 0, autoplay = true) {
     }
   }
 }
+function parseDurSec(d) {
+  if (typeof d === 'number') return d;
+  const parts = String(d || '').split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  return parts.reduce((acc, n) => acc * 60 + n, 0);
+}
+function startNative(song, loadId, startAt = 0, autoplay = true) {
+  Player.nativeState = {
+    vid: song.videoId, pos: startAt || 0,
+    dur: parseDurSec(song.duration), playing: false, at: Date.now(),
+  };
+  try {
+    window.AzusaNative.play(song.videoId, song.title || '',
+      song.artist || song.subtitle || '', song.thumbnail || '');
+    if (startAt > 0) window.AzusaNative.seekTo(Math.round(startAt * 1000));
+    window.AzusaNative.setRate(Player.speed || 1);
+    const vol = Player.muted ? 0 : Number(store.get('vol', 100));
+    if (window.AzusaNative.setVolume) window.AzusaNative.setVolume(Math.max(0, Math.min(1, vol / 100)));
+    if (!autoplay) window.AzusaNative.pause();
+  } catch {
+    fallbackToIframe(song, loadId, startAt);
+  }
+}
+/* Event dari pemutar native Android (MediaPlayer/MediaSession/notifikasi). */
+window.__azusaNativeEvent = (type, posMs, durMs) => {
+  const ns = Player.nativeState;
+  if (Number.isFinite(posMs)) { ns.pos = posMs / 1000; ns.at = Date.now(); }
+  if (Number.isFinite(durMs) && durMs > 0) ns.dur = durMs / 1000;
+  if (type === 'next') { if (!Player.cued) nextTrack(false); return; }
+  if (type === 'prev') { if (!Player.cued) prevTrack(); return; }
+  if (!isNativeEngine()) return;
+  if (type === 'play') { Player.wantPlay = true; ns.playing = true; }
+  else if (type === 'pause') { Player.wantPlay = false; ns.playing = false; }
+  else if (type === 'playing') ns.playing = true;
+  else if (type === 'paused') ns.playing = false;
+  else if (type === 'ended') {
+    ns.playing = false;
+    if (!Player.cued) nextTrack(true);
+    return;
+  } else if (type === 'error') {
+    ns.playing = false;
+    const s = Player.current;
+    if (s && Player._fallbackFor !== s.videoId) fallbackToIframe(s, Player.loadId, engTime());
+    return;
+  } else if (type !== 'time') return;
+  document.body.classList.toggle('paused', !ns.playing);
+  if ('mediaSession' in navigator) {
+    try { navigator.mediaSession.playbackState = ns.playing ? 'playing' : 'paused'; } catch {}
+  }
+  renderPlayButtons();
+  maybeRetryLyrics();
+};
 function startIframe(song, loadId, startAt = 0, autoplay = true) {
   const tryPlay = () => {
     if (loadId !== Player.loadId) return;
@@ -1690,8 +1773,9 @@ function restoreQueue() {
   Player.pending = null;
   const s = Player.current;
   if (!s) return false;
-  Player.engine = playMode();
-  if (playMode() === 'video') {
+  Player.engine = nativeAvailable() ? 'native' : playMode();
+  syncPlayModeUI();
+  if (Player.engine === 'video') {
     const loadId = ++Player.loadId;
     const tryCue = () => {
       if (loadId !== Player.loadId) return;
@@ -1746,16 +1830,25 @@ function startCurrent(opts = {}) {
   const loadId = ++Player.loadId;
   Player.wantPlay = autoplay;
   Player.pipResumeTries = 0;
-  if (playMode() === 'audio' && Player._fallbackFor !== s.videoId) {
+  if (nativeAvailable() && Player._fallbackFor !== s.videoId) {
+    Player.engine = 'native';
+    try { if (Player.yt && Player.ready) Player.yt.pauseVideo(); } catch {}
+    stopAudio();
+    document.body.classList.toggle('paused', !autoplay);
+    startNative(s, loadId, startAt, autoplay);
+  } else if (playMode() === 'audio' && Player._fallbackFor !== s.videoId) {
     Player.engine = 'audio';
     try { if (Player.yt && Player.ready) Player.yt.pauseVideo(); } catch {}
+    stopNative();
     document.body.classList.toggle('paused', !autoplay);
     startAudio(s, loadId, startAt, autoplay);
   } else {
     Player.engine = 'video';
     stopAudio();
+    stopNative();
     startIframe(s, loadId, startAt, autoplay);
   }
+  syncPlayModeUI();
   if (!opts.keepHistory) Library.pushHistory(s);
   if (!opts.keepHistory) {
     Player.lyrics = { synced: null, plain: null, source: null, lines: [] };
@@ -1995,6 +2088,7 @@ function cycleSpeed() {
   Player.speed = SPEEDS[(i + 1) % SPEEDS.length];
   if (Player.yt && Player.ready) Player.yt.setPlaybackRate(Player.speed);
   if (Player.audio) { try { Player.audio.playbackRate = Player.speed; } catch {} }
+  if (window.AzusaNative) { try { window.AzusaNative.setRate(Player.speed); } catch {} }
   $('#np-speed span').textContent = Player.speed + '×';
   persistQueue();
   toast(`Speed: ${Player.speed}×`);
@@ -4098,6 +4192,9 @@ function applyVolumeUI() {
   const vol = Player.muted ? 0 : Number(store.get('vol', 100));
   if (Player.yt && Player.ready) { try { Player.yt.setVolume(vol); } catch {} }
   if (Player.audio) { try { Player.audio.volume = Math.max(0, Math.min(1, vol / 100)); } catch {} }
+  if (window.AzusaNative && window.AzusaNative.setVolume) {
+    try { window.AzusaNative.setVolume(Math.max(0, Math.min(1, vol / 100))); } catch {}
+  }
   const mv = $('#mini-volume'); if (mv) mv.value = vol;
   const nv = $('#np-volume'); if (nv) nv.value = vol;
   const icId = volumeIconId(Number(store.get('vol', 100)), Player.muted);
@@ -4866,6 +4963,7 @@ if (navigator.userAgent.includes('AzusaApp')) {
   setInterval(syncCard, 1000);
   window.__azusaPip = (on) => { document.body.classList.toggle('app-pip', !!on); syncCard(); };
   setInterval(() => {
+    if (isNativeEngine()) return; // audio native lanjut sendiri saat layar mati
     if (!Player.wantPlay || !Player.yt || !Player.ready) return;
     try {
       const st = Player.yt.getPlayerState();
