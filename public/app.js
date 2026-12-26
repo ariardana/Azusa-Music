@@ -867,6 +867,7 @@ const Account = (() => {
   async function boot() {
     cleanupLegacy();
     bindAuthUI();
+    showAuth(); // layar login duluan: jangan blank selagi sesi dicek ke server
     if (!client()) {
       showAuth(id() ? 'Layanan akun gagal dimuat. Periksa koneksi lalu muat ulang halaman.'
         : 'Account service failed to load. Check your connection and reload.');
@@ -877,7 +878,10 @@ const Account = (() => {
       else if (event === 'SIGNED_OUT') exit();
     });
     try {
-      const { data } = await sb.auth.getSession();
+      const { data } = await Promise.race([
+        sb.auth.getSession(),
+        new Promise((res) => setTimeout(() => res({ data: {} }), 8000)),
+      ]);
       if (data && data.session) await enter(data.session);
       else showAuth();
     } catch {
