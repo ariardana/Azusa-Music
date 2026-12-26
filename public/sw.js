@@ -1,4 +1,4 @@
-/* Minimal service worker for Rich Music.
+/* Minimal service worker for Azusa Music.
    Purpose: satisfy the PWA install criteria (installable app) WITHOUT caching
    assets — a stale cache was the reason the old SW was removed. We take control
    immediately and always serve from the network, so updates are never stale. */

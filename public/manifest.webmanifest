@@ -1,6 +1,6 @@
 {
-  "name": "Rich Music",
-  "short_name": "Rich Music",
+  "name": "Azusa Music",
+  "short_name": "Azusa Music",
   "description": "Free Spotify-style web music player using the YouTube Music catalogue.",
   "start_url": "/",
   "scope": "/",
