@@ -125,8 +125,8 @@ const I18N_ID = {
   'Minimize': 'Perkecil', 'Toggle theme': 'Ganti tema', 'Settings': 'Pengaturan',
   'Account': 'Akun', 'Appearance': 'Tampilan', 'Data': 'Data', 'About': 'Tentang',
   'Playback': 'Pemutaran', 'Background': 'Latar',
-  'Background mode keeps playing when you leave the app or lock the screen, with no video. Video mode uses the YouTube player and pauses in the background.':
-    'Mode Latar tetap jalan saat kamu keluar aplikasi atau layar mati, tanpa video. Mode Video memakai pemutar YouTube dan berhenti di latar.',
+  'For background playback, use Picture-in-Picture from the player — music keeps playing when you leave Chrome. Background stream mode is experimental: YouTube often blocks the stream, and playback falls back to video.':
+    'Buat musik tetap jalan di latar, pakai Picture-in-Picture dari pemutar — tetap jalan saat keluar Chrome. Mode Latar masih eksperimental: stream sering diblokir YouTube dan pemutaran balik ke video.',
   'Background stream unavailable — playing video instead': 'Stream latar tidak tersedia — diputar lewat video',
   'Background mode is on — no video or floating widget': 'Mode Latar nyala — tanpa video dan widget melayang',
   'Tap play to start': 'Ketuk putar untuk mulai',
@@ -1039,7 +1039,7 @@ function viewSettings(view) {
         <div class="set-item">
           <div class="set-item-meta">
             <div class="set-item-label">Playback</div>
-            <div class="set-item-desc">Background mode keeps playing when you leave the app or lock the screen, with no video. Video mode uses the YouTube player and pauses in the background.</div>
+            <div class="set-item-desc">For background playback, use Picture-in-Picture from the player — music keeps playing when you leave Chrome. Background stream mode is experimental: YouTube often blocks the stream, and playback falls back to video.</div>
           </div>
           <div class="seg" role="group" aria-label="Playback">
             ${segBtn('set-playmode', 'video', 'Video', playMode() === 'video')}
