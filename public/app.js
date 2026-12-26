@@ -310,7 +310,12 @@ async function spotifyApi(path, extra = {}, creds = spotifyCreds()) {
    client secret. Token hanya di localStorage perangkat ini, tidak ikut
    backup, dan data diambil langsung dari browser ke api.spotify.com. */
 const SP_OAUTH = window.AzusaSpotifyOAuth;
-function spotifyClientId() { return String(store.get('spotify_client_id', '') || '').trim(); }
+/* Client ID aplikasi Spotify Developer milik Azusa (identifier publik,
+   bukan secret). User boleh menggantinya dengan Client ID sendiri. */
+const SPOTIFY_DEFAULT_CLIENT_ID = 'e211bd4a61444c97b91ddecd9b570c0a';
+function spotifyClientId() {
+  return String(store.get('spotify_client_id', '') || '').trim() || SPOTIFY_DEFAULT_CLIENT_ID;
+}
 function spotifyOAuthToken() {
   const t = store.get('spotify_oauth', null);
   return t && t.access_token ? t : null;
@@ -495,11 +500,11 @@ function openSettings() {
         : `Connected as <b>${esc(profile || 'Spotify')}</b> — your Spotify data shows on Home.`}</div>
        <div class="set-row"><button type="button" class="pill-btn" id="sp-oauth-logout">Logout</button></div>`
     : `<div class="sp-note">${id
-        ? 'Login resmi Spotify (OAuth). Butuh Client ID dari aplikasi Spotify Developer milikmu sendiri — gratis, sekali buat.'
-        : 'Official Spotify login (OAuth). Needs a Client ID from your own Spotify Developer app — free, created once.'}</div>
+        ? 'Login resmi Spotify (OAuth). Client ID Azusa sudah terisi — tinggal klik Login. Kamu juga bisa menggantinya dengan Client ID aplikasi Spotify Developer milikmu sendiri.'
+        : 'Official Spotify login (OAuth). The Azusa Client ID is already filled in — just click Log in. You can also replace it with a Client ID from your own Spotify Developer app.'}</div>
        <div class="sp-guide">${id
-        ? `1. Buka <b>developer.spotify.com/dashboard</b> → <b>Create app</b>.<br>2. Isi Redirect URI persis: <b>${esc(redirectUri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Salin</button><br>3. Salin <b>Client ID</b> aplikasimu, tempel di bawah, lalu Login.`
-        : `1. Open <b>developer.spotify.com/dashboard</b> → <b>Create app</b>.<br>2. Set the Redirect URI exactly to: <b>${esc(redirectUri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Copy</button><br>3. Copy your app's <b>Client ID</b>, paste it below, then log in.`}</div>
+        ? `Kalau memakai Client ID sendiri: buka <b>developer.spotify.com/dashboard</b> → <b>Create app</b>, isi Redirect URI persis <b>${esc(redirectUri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Salin</button>, lalu tempel Client ID-nya di bawah.`
+        : `If you use your own Client ID: open <b>developer.spotify.com/dashboard</b> → <b>Create app</b>, set the Redirect URI exactly to <b>${esc(redirectUri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Copy</button>, then paste its Client ID below.`}</div>
        <input type="text" id="sp-client-id" autocomplete="off" spellcheck="false" placeholder="Client ID" value="${esc(spotifyClientId())}">
        <div class="set-row"><button type="button" class="pill-btn primary" id="sp-oauth-login">${id ? 'Login Spotify' : 'Log in with Spotify'}</button></div>`;
   const cookieLabel = `<div class="sp-alt-label">${id ? 'Alternatif: cara cookie (tidak resmi)' : 'Alternative: cookie method (unofficial)'}</div>`;
