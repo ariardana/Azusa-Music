@@ -57,9 +57,11 @@ Di Chrome, aktifkan **⋮ → Situs desktop** jika ingin hasil serupa.
 ### Rekomendasi personal Spotify (opsional)
 Di **Pengaturan → Spotify** kamu bisa menghubungkan akun Spotify sendiri supaya rak rekomendasi personal dan playlist Spotify kamu tampil di Beranda. Lagu yang diklik dicarikan padanannya di YouTube Music lalu diputar seperti biasa.
 
+**Cara resmi (disarankan): login Spotify (OAuth).** Buat aplikasi gratis milikmu sendiri di [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) → **Create app**, isi Redirect URI persis `https://azusa-music.vercel.app/spotify-callback` (untuk deploy sendiri, ganti domainnya; URI yang benar juga ditampilkan di Pengaturan Azusa), lalu salin **Client ID** aplikasimu ke Pengaturan → Spotify dan tekan **Login Spotify**. Azusa memakai Authorization Code + PKCE, jadi tidak ada client secret; token hanya disimpan di browser perangkatmu, tidak ikut file backup, dan data (lagu/artis teratas, terakhir diputar, lagu tersimpan, playlist) diambil langsung dari browser ke API resmi Spotify.
+
 Caranya meniru pendekatan plugin Spotify untuk [Spotube](https://spotube.cc) ([sonic-liberation/spotube-plugin-spotify](https://github.com/sonic-liberation/spotube-plugin-spotify)) — terima kasih atas inspirasinya; implementasi di sini ditulis ulang dari nol dalam JavaScript. Azusa Music tidak berafiliasi dengan Spotify atau Spotube.
 
-Karena ini web (bukan aplikasi), login otomatis tidak bisa: kamu menempel cookie sesi `sp_dc` dari browser desktop secara manual (panduan ada di Pengaturan). Cookie itu setara kunci sesi akun — hanya disimpan di browser perangkatmu, tidak ikut file backup, dan tidak disimpan di server. API yang dipakai tidak resmi, jadi fitur ini bisa berhenti bekerja sewaktu-waktu kalau Spotify mengubah protokolnya.
+Alternatif tidak resmi: menempel cookie sesi `sp_dc` dari browser desktop secara manual (panduan ada di Pengaturan). Cookie itu setara kunci sesi akun — hanya disimpan di browser perangkatmu, tidak ikut file backup, dan tidak disimpan di server. API yang dipakai tidak resmi, jadi fitur ini bisa berhenti bekerja sewaktu-waktu kalau Spotify mengubah protokolnya.
 
 ### Search
 - Saran otomatis saat mengetik

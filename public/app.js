@@ -305,6 +305,180 @@ async function spotifyApi(path, extra = {}, creds = spotifyCreds()) {
   if (!r.ok) throw new Error(d.error || `Spotify -> ${r.status}`);
   return d;
 }
+/* ---- Spotify login resmi (OAuth Authorization Code + PKCE) ----
+   Client ID milik user sendiri (dari Spotify Developer Dashboard), tanpa
+   client secret. Token hanya di localStorage perangkat ini, tidak ikut
+   backup, dan data diambil langsung dari browser ke api.spotify.com. */
+const SP_OAUTH = window.AzusaSpotifyOAuth;
+function spotifyClientId() { return String(store.get('spotify_client_id', '') || '').trim(); }
+function spotifyOAuthToken() {
+  const t = store.get('spotify_oauth', null);
+  return t && t.access_token ? t : null;
+}
+function spotifyRedirectUri() { return `${location.origin}/spotify-callback`; }
+function spotifyLogout() {
+  localStorage.removeItem('smw_spotify_oauth');
+  localStorage.removeItem('smw_spotify_profile');
+  sessionStorage.removeItem('smw_spotify_verifier');
+  sessionStorage.removeItem('smw_spotify_state');
+}
+async function startSpotifyLogin(clientId) {
+  const verifier = SP_OAUTH.randomString(64);
+  const state = SP_OAUTH.randomString(32);
+  const challenge = await SP_OAUTH.pkceChallenge(verifier);
+  sessionStorage.setItem('smw_spotify_verifier', verifier);
+  sessionStorage.setItem('smw_spotify_state', state);
+  store.set('spotify_client_id', clientId);
+  location.href = SP_OAUTH.authorizeUrl({
+    clientId, redirectUri: spotifyRedirectUri(), challenge, state,
+  });
+}
+async function spotifyTokenRequest(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(params).toString(),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error_description || d.error || `Spotify token -> ${r.status}`);
+  return d;
+}
+/* Runs at boot when Spotify redirects back to /spotify-callback. */
+async function handleSpotifyCallback() {
+  if (location.pathname !== '/spotify-callback') return false;
+  const id = LANG === 'id';
+  const q = new URLSearchParams(location.search);
+  const finish = (ok, msg) => {
+    sessionStorage.removeItem('smw_spotify_verifier');
+    sessionStorage.removeItem('smw_spotify_state');
+    history.replaceState(null, '', '/#/home');
+    toast(msg);
+    return ok;
+  };
+  if (q.get('error')) {
+    return finish(false, id ? 'Login Spotify dibatalkan.' : 'Spotify login was cancelled.');
+  }
+  const code = q.get('code');
+  const state = q.get('state');
+  const verifier = sessionStorage.getItem('smw_spotify_verifier');
+  const wantState = sessionStorage.getItem('smw_spotify_state');
+  if (!code || !verifier || !state || state !== wantState) {
+    return finish(false, id ? 'Login Spotify gagal: sesi tidak cocok. Coba lagi dari Pengaturan.' : 'Spotify login failed: session mismatch. Try again from Settings.');
+  }
+  try {
+    const d = await spotifyTokenRequest({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: spotifyRedirectUri(),
+      client_id: spotifyClientId(),
+      code_verifier: verifier,
+    });
+    const token = SP_OAUTH.tokenFromResponse(d);
+    if (!token) throw new Error('no token');
+    store.set('spotify_oauth', token);
+    try {
+      const me = await spotifyWebApi('/me');
+      if (me && (me.display_name || me.id)) store.set('spotify_profile', me.display_name || me.id);
+    } catch {}
+    return finish(true, id ? 'Login Spotify berhasil' : 'Logged in to Spotify');
+  } catch (e) {
+    return finish(false, (id ? 'Login Spotify gagal: ' : 'Spotify login failed: ') + (e.message || ''));
+  }
+}
+async function getSpotifyAccessToken(forceRefresh = false) {
+  let token = spotifyOAuthToken();
+  if (!token) return null;
+  if (!forceRefresh && !SP_OAUTH.isExpiring(token)) return token.access_token;
+  if (!token.refresh_token || !spotifyClientId()) { spotifyLogout(); return null; }
+  try {
+    const d = await spotifyTokenRequest({
+      grant_type: 'refresh_token',
+      refresh_token: token.refresh_token,
+      client_id: spotifyClientId(),
+    });
+    token = SP_OAUTH.tokenFromResponse(d, token.refresh_token);
+    if (!token) throw new Error('no token');
+    store.set('spotify_oauth', token);
+    return token.access_token;
+  } catch {
+    spotifyLogout();
+    return null;
+  }
+}
+async function spotifyWebApi(path, retry = true) {
+  const access = await getSpotifyAccessToken();
+  if (!access) throw new Error(LANG === 'id' ? 'Sesi Spotify berakhir. Login lagi di Pengaturan.' : 'Spotify session expired. Log in again in Settings.');
+  const r = await fetch(`https://api.spotify.com/v1${path}`, {
+    headers: { Authorization: `Bearer ${access}` },
+  });
+  if (r.status === 401 && retry) {
+    const fresh = await getSpotifyAccessToken(true);
+    if (fresh) return spotifyWebApi(path, false);
+  }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((d.error && d.error.message) || `Spotify API -> ${r.status}`);
+  return d;
+}
+/* Personal shelves from the official Web API. Each shelf fails independently. */
+async function spotifyOAuthSections(id) {
+  const jobs = [
+    ['/me/top/tracks?limit=20&time_range=medium_term',
+      id ? 'Lagu teratas kamu di Spotify' : 'Your top Spotify tracks',
+      (d) => SP_OAUTH.dedupeItems((d.items || []).map(SP_OAUTH.trackItem))],
+    ['/me/player/recently-played?limit=20',
+      id ? 'Terakhir diputar di Spotify' : 'Recently played on Spotify',
+      (d) => SP_OAUTH.dedupeItems((d.items || []).map((x) => SP_OAUTH.trackItem(x && x.track)))],
+    ['/me/tracks?limit=20',
+      id ? 'Lagu tersimpan di Spotify' : 'Your saved Spotify songs',
+      (d) => SP_OAUTH.dedupeItems((d.items || []).map((x) => SP_OAUTH.trackItem(x && x.track)))],
+    ['/me/playlists?limit=50',
+      id ? 'Playlist Spotify kamu' : 'Your Spotify playlists',
+      (d) => SP_OAUTH.dedupeItems((d.items || []).map(SP_OAUTH.playlistItem))],
+    ['/me/top/artists?limit=20&time_range=medium_term',
+      id ? 'Artis teratas kamu' : 'Your top artists',
+      (d) => SP_OAUTH.dedupeItems((d.items || []).map(SP_OAUTH.artistItem))],
+  ];
+  const results = await Promise.allSettled(jobs.map(async ([path, title, map]) => {
+    const items = map(await spotifyWebApi(path));
+    return items.length ? { title, items } : null;
+  }));
+  const sections = results.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
+  if (!sections.length) {
+    const firstError = results.find((r) => r.status === 'rejected');
+    throw (firstError && firstError.reason) || new Error(id ? 'Spotify tidak mengembalikan data.' : 'Spotify returned no data.');
+  }
+  return sections;
+}
+/* Playlist/album page data via OAuth (preferred over the cookie route). */
+async function spotifyOAuthCollection(kind, spotifyId) {
+  if (kind === 'playlist') {
+    const [meta, page] = await Promise.all([
+      spotifyWebApi(`/playlists/${encodeURIComponent(spotifyId)}?fields=name,description,images,owner(display_name),tracks(total)`),
+      spotifyWebApi(`/playlists/${encodeURIComponent(spotifyId)}/tracks?limit=100&fields=items(track(name,uri,id,duration_ms,artists(name),album(images)))`),
+    ]);
+    const item = SP_OAUTH.playlistItem(meta);
+    return {
+      title: meta.name || 'Spotify',
+      subtitle: (meta.owner && meta.owner.display_name) || '',
+      thumbnail: item ? item.thumbnail : '',
+      tracks: SP_OAUTH.dedupeItems((page.items || []).map((x) => SP_OAUTH.trackItem(x && x.track))),
+    };
+  }
+  const a = await spotifyWebApi(`/albums/${encodeURIComponent(spotifyId)}`);
+  const item = SP_OAUTH.albumItem(a);
+  const cover = item ? item.thumbnail : '';
+  const tracks = ((a.tracks && a.tracks.items) || []).map((t) => {
+    const it = SP_OAUTH.trackItem({ ...t, album: { images: a.images } });
+    if (it && !it.thumbnail) it.thumbnail = cover;
+    return it;
+  }).filter(Boolean);
+  return {
+    title: a.name || 'Spotify',
+    subtitle: item ? item.subtitle : '',
+    thumbnail: cover,
+    tracks,
+  };
+}
 function openSettings() {
   const modal = $('#modal'), body = $('#modal-body'), actions = $('.modal-actions');
   $('#modal-title').textContent = LANG === 'id' ? 'Pengaturan' : 'Settings';
@@ -312,7 +486,24 @@ function openSettings() {
   const langBtn = (lid, label) =>
     `<button type="button" class="pill-btn${LANG === lid ? ' primary' : ''}" data-set-lang="${lid}">${label}</button>`;
   const spConnected = !!spotifyCreds();
-  const spotifyHTML = spConnected
+  const oauthOn = !!spotifyOAuthToken();
+  const profile = store.get('spotify_profile', '');
+  const redirectUri = spotifyRedirectUri();
+  const oauthHTML = oauthOn
+    ? `<div class="sp-status"><span class="sp-dot"></span>${id
+        ? `Terhubung sebagai <b>${esc(profile || 'Spotify')}</b> — data Spotify kamu tampil di Beranda.`
+        : `Connected as <b>${esc(profile || 'Spotify')}</b> — your Spotify data shows on Home.`}</div>
+       <div class="set-row"><button type="button" class="pill-btn" id="sp-oauth-logout">Logout</button></div>`
+    : `<div class="sp-note">${id
+        ? 'Login resmi Spotify (OAuth). Butuh Client ID dari aplikasi Spotify Developer milikmu sendiri — gratis, sekali buat.'
+        : 'Official Spotify login (OAuth). Needs a Client ID from your own Spotify Developer app — free, created once.'}</div>
+       <div class="sp-guide">${id
+        ? `1. Buka <b>developer.spotify.com/dashboard</b> → <b>Create app</b>.<br>2. Isi Redirect URI persis: <b>${esc(redirectUri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Salin</button><br>3. Salin <b>Client ID</b> aplikasimu, tempel di bawah, lalu Login.`
+        : `1. Open <b>developer.spotify.com/dashboard</b> → <b>Create app</b>.<br>2. Set the Redirect URI exactly to: <b>${esc(redirectUri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Copy</button><br>3. Copy your app's <b>Client ID</b>, paste it below, then log in.`}</div>
+       <input type="text" id="sp-client-id" autocomplete="off" spellcheck="false" placeholder="Client ID" value="${esc(spotifyClientId())}">
+       <div class="set-row"><button type="button" class="pill-btn primary" id="sp-oauth-login">${id ? 'Login Spotify' : 'Log in with Spotify'}</button></div>`;
+  const cookieLabel = `<div class="sp-alt-label">${id ? 'Alternatif: cara cookie (tidak resmi)' : 'Alternative: cookie method (unofficial)'}</div>`;
+  const spotifyHTML = oauthHTML + cookieLabel + (spConnected
     ? `<div class="sp-status"><span class="sp-dot"></span>${id ? 'Terhubung — rekomendasi Spotify kamu tampil di Beranda.' : 'Connected — your Spotify recommendations show on Home.'}</div>
        <div class="set-row"><button type="button" class="pill-btn" id="sp-disconnect">${id ? 'Putuskan' : 'Disconnect'}</button></div>`
     : `<div class="sp-note">${id
@@ -326,7 +517,7 @@ function openSettings() {
         : 'How to get sp_dc: in a desktop browser, log in to <b>open.spotify.com</b>, press <b>F12</b> → <b>Application</b> tab → <b>Cookies</b> → <b>https://open.spotify.com</b> → copy the <b>sp_dc</b> value (and <b>sp_t</b> if present).'}</div>
        <div class="sp-warn">${id
         ? 'Cookie ini setara kunci sesi akun Spotify. Ia hanya disimpan di browser perangkat ini, tidak ikut file backup, dan tidak disimpan di server Azusa. Jangan bagikan ke siapa pun.'
-        : 'This cookie is equivalent to your Spotify session key. It is stored only in this device\'s browser, never included in backup files, and never stored on the Azusa server. Do not share it with anyone.'}</div>`;
+        : 'This cookie is equivalent to your Spotify session key. It is stored only in this device\'s browser, never included in backup files, and never stored on the Azusa server. Do not share it with anyone.'}</div>`);
   body.innerHTML = `
     <div class="set-label">${id ? 'Bahasa' : 'Language'}</div>
     <div class="set-row">${langBtn('id', 'Indonesia')}${langBtn('en', 'English')}</div>
@@ -346,6 +537,29 @@ function openSettings() {
     applyAccent(b.dataset.setAccent);
     body.querySelectorAll('.accent-dot').forEach((d) => d.classList.toggle('on', d === b));
   }));
+  const spLogin = $('#sp-oauth-login', body);
+  if (spLogin) spLogin.addEventListener('click', async () => {
+    const cid = $('#sp-client-id', body).value.trim();
+    if (!/^[A-Za-z0-9]{16,64}$/.test(cid)) {
+      toast(id ? 'Client ID-nya sepertinya tidak valid.' : 'That Client ID looks invalid.');
+      return;
+    }
+    spLogin.disabled = true;
+    try { await startSpotifyLogin(cid); }
+    catch (e) { spLogin.disabled = false; toast(e.message || 'Login gagal.'); }
+  });
+  const spCopy = $('#sp-copy-redirect', body);
+  if (spCopy) spCopy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(redirectUri); toast(id ? 'Redirect URI disalin' : 'Redirect URI copied'); }
+    catch { toast(redirectUri); }
+  });
+  const spLogout = $('#sp-oauth-logout', body);
+  if (spLogout) spLogout.addEventListener('click', () => {
+    spotifyLogout();
+    toast(id ? 'Logout Spotify' : 'Logged out of Spotify');
+    openSettings();
+    route();
+  });
   const spConnect = $('#sp-connect', body);
   if (spConnect) spConnect.addEventListener('click', async () => {
     const sp_dc = $('#sp-dc', body).value.trim();
@@ -1997,24 +2211,29 @@ async function viewHome(view) {
 /* Personal Spotify shelves, loaded async so Home never blocks on them. */
 async function loadSpotifyHome() {
   const slot = $('#spotify-slot');
-  if (!slot || !spotifyCreds()) return;
+  if (!slot || (!spotifyOAuthToken() && !spotifyCreds())) return;
   const id = LANG === 'id';
   slot.innerHTML = `<div class="shelf"><div class="shelf-title">${id ? 'Dari Spotify kamu' : 'From your Spotify'}</div>
     <div class="sp-note">${id ? 'Memuat rekomendasi Spotify…' : 'Loading your Spotify recommendations…'}</div></div>`;
   try {
-    const [home, library] = await Promise.all([
-      spotifyApi('/api/spotify/home'),
-      spotifyApi('/api/spotify/library').catch(() => ({ items: [] })),
-    ]);
-    if (!document.body.contains(slot)) return;
     let html = '';
-    if (library.items && library.items.length) {
-      html += shelfHTML({
-        title: id ? 'Playlist Spotify kamu' : 'Your Spotify playlists',
-        items: library.items,
-      });
+    if (spotifyOAuthToken()) {
+      const sections = await spotifyOAuthSections(id);
+      html += sections.map((sec) => shelfHTML(sec)).join('');
+    } else {
+      const [home, library] = await Promise.all([
+        spotifyApi('/api/spotify/home'),
+        spotifyApi('/api/spotify/library').catch(() => ({ items: [] })),
+      ]);
+      if (library.items && library.items.length) {
+        html += shelfHTML({
+          title: id ? 'Playlist Spotify kamu' : 'Your Spotify playlists',
+          items: library.items,
+        });
+      }
+      html += (home.sections || []).map((sec) => shelfHTML(sec)).join('');
     }
-    html += (home.sections || []).map((sec) => shelfHTML(sec)).join('');
+    if (!document.body.contains(slot)) return;
     if (!html) throw new Error(id ? 'Spotify tidak mengembalikan rekomendasi.' : 'Spotify returned no recommendations.');
     slot.innerHTML = `<div class="sp-head">${id ? 'Dari Spotify kamu' : 'From your Spotify'}</div>` + html;
     bindItems(slot);
@@ -2031,7 +2250,7 @@ async function loadSpotifyHome() {
 /* Spotify playlist/album page: track list matched to YouTube on play. */
 async function viewSpotifyCollection(view, kind, spotifyId) {
   const id = LANG === 'id';
-  if (!spotifyCreds()) {
+  if (!spotifyOAuthToken() && !spotifyCreds()) {
     view.innerHTML = emptyHTML(
       id ? 'Spotify belum terhubung' : 'Spotify is not connected',
       id ? 'Hubungkan akun Spotify di Pengaturan dulu.' : 'Connect your Spotify account in Settings first.',
@@ -2041,7 +2260,9 @@ async function viewSpotifyCollection(view, kind, spotifyId) {
     return;
   }
   view.innerHTML = skeletonHTML;
-  const d = await spotifyApi(`/api/spotify/${kind}`, { uri: `spotify:${kind}:${spotifyId}` });
+  const d = spotifyOAuthToken()
+    ? await spotifyOAuthCollection(kind, spotifyId)
+    : await spotifyApi(`/api/spotify/${kind}`, { uri: `spotify:${kind}:${spotifyId}` });
   applyTint(spotifyId);
   const tracks = d.tracks || [];
   const kicker = kind === 'album' ? 'Album · Spotify' : 'Playlist · Spotify';
@@ -2510,8 +2731,9 @@ async function importFromLink(url) {
 }
 
 /* ---- backup / restore whole local library as a JSON file ----
-   Fields are listed explicitly; the Spotify session cookie
-   (spotify_sp_dc / spotify_sp_t) is deliberately never included. */
+   Fields are listed explicitly; Spotify credentials (spotify_sp_dc /
+   spotify_sp_t cookie, spotify_client_id, spotify_oauth tokens) are
+   deliberately never included. */
 function backupLibrary() {
   const data = {
     app: 'azusa-music',
@@ -3974,4 +4196,4 @@ document.addEventListener('error', (e) => {
 window.addEventListener('pagehide', persistQueue);
 document.addEventListener('visibilitychange', () => { if (document.hidden) persistQueue(); });
 restoreQueue();
-route();
+handleSpotifyCallback().catch(() => {}).finally(() => route());
