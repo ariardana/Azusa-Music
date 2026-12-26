@@ -1369,6 +1369,7 @@ function ensureAudio() {
   return a;
 }
 function stopAudio() {
+  if (Player._proxyAbort) { try { Player._proxyAbort.abort(); } catch {} Player._proxyAbort = null; }
   const a = Player.audio;
   if (!a) return;
   try { a.pause(); a.removeAttribute('src'); a.load(); } catch {}
@@ -1624,6 +1625,42 @@ async function getProxyUrl() {
     return proxyUrlCache.url || null; // config gagal: pakai cache lama bila ada
   }
 }
+/* Pinggy free menyisipkan interstitial HTML untuk UA browser;
+   header X-Pinggy-No-Screen menembusnya (terbukti 206 audio/mp4),
+   tapi elemen <audio> tidak bisa kirim header. Jadi jalur proxy
+   fetch() dulu dengan header itu, putar blob objectURL-nya.
+   Cache blob LRU maks 3 lagu (skip balik tidak unduh ulang). */
+const proxyBlobCache = new Map(); // videoId -> objectURL
+async function fetchProxyBlobUrl(proxyUrl, videoId) {
+  const hit = proxyBlobCache.get(videoId);
+  if (hit) { proxyBlobCache.delete(videoId); proxyBlobCache.set(videoId, hit); return hit; }
+  if (Player._proxyAbort) { try { Player._proxyAbort.abort(); } catch {} }
+  const c = new AbortController();
+  Player._proxyAbort = c;
+  const t = setTimeout(() => c.abort(), 90000);
+  try {
+    const r = await fetch(`${proxyUrl}/stream?v=${encodeURIComponent(videoId)}`, {
+      headers: { 'X-Pinggy-No-Screen': 'true' }, signal: c.signal,
+    });
+    if (!r.ok) throw new Error('proxy ' + r.status);
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    if (!ct.startsWith('audio/')) throw new Error('proxy bukan audio: ' + ct);
+    const blob = await r.blob();
+    if (!blob.size) throw new Error('proxy blob kosong');
+    const url = URL.createObjectURL(blob);
+    proxyBlobCache.set(videoId, url);
+    while (proxyBlobCache.size > 3) {
+      const oldest = proxyBlobCache.keys().next().value;
+      if (oldest === videoId) break;
+      try { URL.revokeObjectURL(proxyBlobCache.get(oldest)); } catch {}
+      proxyBlobCache.delete(oldest);
+    }
+    return url;
+  } finally {
+    clearTimeout(t);
+    if (Player._proxyAbort === c) Player._proxyAbort = null;
+  }
+}
 /* Coba putar satu URL audio; true bila benar-benar jalan/termuat.
    Error listener global ditahan lewat dataset.trying agar fallback
    antar-sumber ditangani di sini, bukan langsung iframe. */
@@ -1692,8 +1729,12 @@ async function startAudio(song, loadId, startAt = 0, autoplay = true) {
   const proxyUrl = await getProxyUrl();
   if (stale()) return;
   if (proxyUrl) {
-    const r = await tryPlayAudioSrc(song, loadId, startAt, autoplay,
-      `${proxyUrl}/stream?v=${encodeURIComponent(song.videoId)}`, 'proxy');
+    let blobUrl = null;
+    try { blobUrl = await fetchProxyBlobUrl(proxyUrl, song.videoId); } catch {}
+    if (stale()) return;
+    const r = blobUrl
+      ? await tryPlayAudioSrc(song, loadId, startAt, autoplay, blobUrl, 'proxy')
+      : false;
     if (stale()) return;
     if (r === true || r === 'not-allowed') {
       setPotDiag('stream', 'stream-ok', 'sumber proxy/vm, stream jalan');
