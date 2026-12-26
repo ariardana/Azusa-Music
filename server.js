@@ -708,8 +708,27 @@ app.get('/api/sponsorblock', route(async (req, res) => {
    plays the URL directly — no proxying through this server.
    Stream URLs expire after ~6h; cache 45 minutes. Never log the URL. */
 const STREAM_TTL_MS = 45 * 60 * 1000;
-const STREAM_CLIENTS = [
-  {
+const STREAM_TIMEOUT_MS = 7_000;
+/* Client chain, proven from the VM 2026-12-27 on BLQPNaBklGA (playability
+   OK + direct itag 140 + Range 206): ANDROID_VR 1.65.10 only works WITH a
+   visitorData (without it: LOGIN_REQUIRED even from a residential-ish VM;
+   1.60.19 fails even with one), IOS 20.10.4 and ANDROID 20.10.38 work with
+   or without. Dropped after failing from the VM outright:
+   TVHTML5_SIMPLY_EMBEDDED_PLAYER (403), WEB_EMBEDDED_PLAYER (ERROR),
+   ANDROID_TESTSUITE (UNPLAYABLE), ANDROID_CREATOR / IOS_CREATOR /
+   ANDROID_MUSIC / IOS_MUSIC (LOGIN_REQUIRED), TVHTML5 (UNPLAYABLE).
+   On Vercel (datacenter IP) IOS/ANDROID without visitorData returned
+   LOGIN_REQUIRED for every song, hence visitorData first + VR first. */
+const STREAM_CLIENTS = {
+  vr: {
+    client: {
+      clientName: 'ANDROID_VR', clientVersion: '1.65.10', deviceMake: 'Oculus',
+      deviceModel: 'Quest 3', osName: 'Android', osVersion: '12L',
+      androidSdkVersion: 32, hl: 'en', gl: 'US',
+    },
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+  },
+  ios: {
     client: {
       clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple',
       deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82',
@@ -717,19 +736,36 @@ const STREAM_CLIENTS = [
     },
     ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
   },
-  {
+  android: {
     client: {
       clientName: 'ANDROID', clientVersion: '20.10.38', androidSdkVersion: 35,
       osName: 'Android', osVersion: '15', hl: 'id', gl: 'ID',
     },
     ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
   },
-];
+};
 
-async function fetchStreamUrl(videoId) {
-  let lastStatus = '';
-  for (const { client, ua } of STREAM_CLIENTS) {
-    const res = await fetchTimeout(
+/* visitorData from a light guide call (2.4KB, vs ~400KB browse). Cached
+   20 minutes per process; a LOGIN_REQUIRED round forces a fresh one.
+   Only successes are cached (cached()), so a failure retries next time. */
+let visitorDataCache = { v: null, t: 0 };
+async function getVisitorData(force = false) {
+  if (!force && visitorDataCache.v && Date.now() - visitorDataCache.t < 20 * 60 * 1000) {
+    return visitorDataCache.v;
+  }
+  const d = await yt('guide', {}, STREAM_TIMEOUT_MS);
+  const vd = (d.responseContext || {}).visitorData || null;
+  if (vd) visitorDataCache = { v: vd, t: Date.now() };
+  return vd;
+}
+
+/* One player attempt. Resolves the stream object, rejects with a short
+   status string (never the stream URL) for the final 502 message. */
+async function tryStreamClient(videoId, { client, ua }, visitorData) {
+  const c = visitorData ? { ...client, visitorData } : client;
+  let res;
+  try {
+    res = await fetchTimeout(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       {
         method: 'POST',
@@ -740,47 +776,88 @@ async function fetchStreamUrl(videoId) {
           Referer: 'https://www.youtube.com/',
         },
         body: JSON.stringify({
-          context: { client },
+          context: { client: c },
           videoId,
           playbackContext: { contentPlaybackContext: { signatureTimestamp: 20000 } },
           contentCheckOk: true,
           racyCheckOk: true,
         }),
       },
-      YTM_TIMEOUT_MS
+      STREAM_TIMEOUT_MS
     );
-    if (!res.ok) { lastStatus = `player request failed (${res.status})`; continue; }
-    let d;
-    try {
-      d = await res.json();
-    } catch {
-      lastStatus = 'player returned an invalid response';
-      continue;
-    }
-    const play = d.playabilityStatus || {};
-    const formats = ((d.streamingData || {}).adaptiveFormats || [])
-      .filter((f) => f && f.url && String(f.mimeType || '').startsWith('audio/'));
-    if (play.status !== 'OK' || !formats.length) {
-      lastStatus = `not playable via stream (${play.status || 'no formats'})`;
-      continue;
-    }
-    // Prefer itag 140 (m4a 128kbps, plays everywhere incl. iOS Safari),
-    // then any other mp4 audio, then the best opus/webm.
-    const byBitrate = (a, b) => (b.bitrate || 0) - (a.bitrate || 0);
-    const pick = formats.find((f) => f.itag === 140)
-      || formats.filter((f) => String(f.mimeType).startsWith('audio/mp4')).sort(byBitrate)[0]
-      || formats.sort(byBitrate)[0];
-    const expiresIn = Number((d.streamingData || {}).expiresInSeconds) || 0;
-    return {
-      url: pick.url,
-      mimeType: pick.mimeType,
-      bitrate: pick.bitrate || null,
-      itag: pick.itag || null,
-      durationSeconds: Number((d.videoDetails || {}).lengthSeconds) || null,
-      expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : null,
-    };
+  } catch (e) {
+    throw new Error(e && e.status === 504 ? 'player request timed out' : 'player request failed');
   }
-  throw new HttpError(502, `Audio stream unavailable: ${lastStatus || 'no client worked'}`);
+  if (!res.ok) throw new Error(`player request failed (${res.status})`);
+  let d;
+  try {
+    d = await res.json();
+  } catch {
+    throw new Error('player returned an invalid response');
+  }
+  const play = d.playabilityStatus || {};
+  const formats = ((d.streamingData || {}).adaptiveFormats || [])
+    .filter((f) => f && f.url && String(f.mimeType || '').startsWith('audio/'));
+  if (play.status !== 'OK' || !formats.length) {
+    throw new Error(`not playable via stream (${play.status || 'no formats'})`);
+  }
+  // Prefer itag 140 (m4a 128kbps, plays everywhere incl. iOS Safari),
+  // then any other mp4 audio, then the best opus/webm.
+  const byBitrate = (a, b) => (b.bitrate || 0) - (a.bitrate || 0);
+  const pick = formats.find((f) => f.itag === 140)
+    || formats.filter((f) => String(f.mimeType).startsWith('audio/mp4')).sort(byBitrate)[0]
+    || formats.sort(byBitrate)[0];
+  const expiresIn = Number((d.streamingData || {}).expiresInSeconds) || 0;
+  return {
+    url: pick.url,
+    mimeType: pick.mimeType,
+    bitrate: pick.bitrate || null,
+    itag: pick.itag || null,
+    durationSeconds: Number((d.videoDetails || {}).lengthSeconds) || null,
+    expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : null,
+  };
+}
+
+async function fetchStreamUrl(videoId) {
+  const statuses = [];
+  const attempt = async (def, vd) => {
+    try {
+      return await tryStreamClient(videoId, def, vd);
+    } catch (e) {
+      statuses.push(e.message);
+      return null;
+    }
+  };
+  let vd = null;
+  try { vd = await getVisitorData(); } catch { /* fall through without */ }
+  if (vd) {
+    // VR first (best datacenter track record), then IOS+ANDROID in
+    // parallel, then VR once more with a fresh visitorData in case the
+    // cached one got flagged. Worst case ~7+7+7s + guide, under 25s.
+    const vr = await attempt(STREAM_CLIENTS.vr, vd);
+    if (vr) return vr;
+    const pair = await Promise.all([
+      attempt(STREAM_CLIENTS.ios, vd),
+      attempt(STREAM_CLIENTS.android, vd),
+    ]);
+    const hit = pair.find(Boolean);
+    if (hit) return hit;
+    try {
+      const fresh = await getVisitorData(true);
+      if (fresh && fresh !== vd) {
+        const retry = await attempt(STREAM_CLIENTS.vr, fresh);
+        if (retry) return retry;
+      }
+    } catch { /* keep original statuses */ }
+  } else {
+    const pair = await Promise.all([
+      attempt(STREAM_CLIENTS.ios, null),
+      attempt(STREAM_CLIENTS.android, null),
+    ]);
+    const hit = pair.find(Boolean);
+    if (hit) return hit;
+  }
+  throw new HttpError(502, `Audio stream unavailable: ${statuses[statuses.length - 1] || 'no client worked'}`);
 }
 
 app.get('/api/stream', route(async (req, res) => {
