@@ -13,10 +13,8 @@
      6. routes (catalog, playback, resolve, download, lyrics, thumb)
      7. 404 / SPA fallback / export
 
-   Spotify login is OAuth PKCE handled entirely in the browser
-   (public/spotify-oauth.js); this server never sees or stores
-   Spotify tokens. The only Spotify-related job here is serving
-   the SPA shell at /spotify-callback.
+   Accounts (Supabase Auth + Postgres) are handled entirely in
+   the browser; this server never sees account tokens or data.
    ============================================================ */
 const express = require('express');
 const path = require('path');
@@ -47,11 +45,6 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
-
-/* Spotify OAuth redirect target: serve the SPA; app.js finishes the PKCE flow. */
-app.get('/spotify-callback', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
-});
 
 /* ---------------- 2. errors / validation helpers ----------------
    All API errors are JSON: { error: "..." } with a meaningful status:

@@ -6,7 +6,7 @@ self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 /* Pure network pass-through (no offline cache), with one retry for page
    navigations so a momentary network hiccup (e.g. returning from the
-   Spotify login redirect) does not land on Chrome's error page. */
+   a login redirect) does not land on Chrome's error page. */
 self.addEventListener('fetch', (event) => {
   if (event.request.mode === 'navigate') {
     event.respondWith(

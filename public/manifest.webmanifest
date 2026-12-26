@@ -1,7 +1,7 @@
 {
   "name": "Azusa Music",
   "short_name": "Azusa Music",
-  "description": "Free Spotify-style web music player using the YouTube Music catalogue.",
+  "description": "Free web music player using the YouTube Music catalogue, with your own Azusa account.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

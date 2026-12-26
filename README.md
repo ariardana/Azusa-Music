@@ -2,7 +2,7 @@
 
 # Azusa Music
 
-**Pemutar musik web gratis** bergaya Spotify, katalog [YouTube Music](https://music.youtube.com). Tanpa akun.
+**Pemutar musik web gratis**, katalog [YouTube Music](https://music.youtube.com), dengan akun Azusa sendiri.
 
 - **Website:** [azusa-music.vercel.app](https://azusa-music.vercel.app)
 - **Repo:** [github.com/ariardana/Azusa-Music](https://github.com/ariardana/Azusa-Music)
@@ -14,11 +14,11 @@ Project ini **gratis** dan **bebas dipakai**. Fork, ubah, deploy sendiri, atau b
 
 ## Tentang
 
-Azusa Music adalah pemutar musik di browser. Cari lagu, buka album dan artis, buat playlist, lihat lirik, atur antrian — semuanya tanpa daftar akun.
+Azusa Music adalah pemutar musik di browser. Masuk dengan akun Azusa (email + password atau Google), lalu cari lagu, buka album dan artis, buat playlist, lihat lirik, dan atur antrian.
 
-Library (favorit, playlist, riwayat, statistik) tersimpan di perangkatmu. Audio diputar lewat pemutar resmi YouTube.
+Library (favorit, playlist, riwayat, statistik) tersimpan di akun Azusa kamu (Supabase, Row Level Security) dan sinkron antar perangkat; rekomendasi personal dibangun dari favorit dan riwayat dengarmu. Audio diputar lewat pemutar resmi YouTube.
 
-Tidak berafiliasi dengan YouTube, Google, atau Spotify.
+Tidak berafiliasi dengan YouTube atau Google.
 
 ---
 
@@ -50,14 +50,14 @@ Di Chrome, aktifkan **⋮ → Situs desktop** jika ingin hasil serupa.
 - Sapaan sesuai waktu dan tanggal
 - Recently played
 - Mix for you — rekomendasi dari favorit & riwayat
-- Liked songs, playlist lokal, item Saved
+- Liked songs, playlist kamu, item Saved
 - Rak YouTube Music
 - Carousel geser; di desktop ada panah
 
-### Rekomendasi personal Spotify (opsional)
-Di **Pengaturan → Spotify** kamu bisa menghubungkan akun Spotify sendiri supaya rak rekomendasi personal dan playlist Spotify kamu tampil di Beranda. Lagu yang diklik dicarikan padanannya di YouTube Music lalu diputar seperti biasa.
+### Akun Azusa & rekomendasi personal
+Azusa wajib login: daftar/masuk pakai **email + password** atau **Google**. Playlist, favorit, riwayat, item Saved, dan pengaturan (bahasa/tema/aksen) tersimpan di database Azusa (Supabase Postgres dengan Row Level Security — tiap user hanya bisa mengakses datanya sendiri) dan sinkron antar perangkat. Data lokal lama di browser otomatis diunggah ke akun pas pertama login, sekali saja.
 
-**Login resmi Spotify (OAuth).** Client ID Azusa sudah terisi di Pengaturan → Spotify — tinggal tekan **Login Spotify**. Kamu juga bisa memakai aplikasi gratis milikmu sendiri dari [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) → **Create app**, isi Redirect URI persis `https://azusa-music.vercel.app/spotify-callback` (untuk deploy sendiri, ganti domainnya; URI yang benar juga ditampilkan di Pengaturan Azusa), lalu salin **Client ID** aplikasimu ke Pengaturan. Azusa memakai Authorization Code + PKCE, jadi tidak ada client secret; token hanya disimpan di browser perangkatmu, tidak ikut file backup, dan data (lagu/artis teratas, terakhir diputar, lagu tersimpan, playlist) diambil langsung dari browser ke API resmi Spotify. Azusa Music tidak berafiliasi dengan Spotify.
+Rak personal Beranda — **Mix buat kamu**, **Karena kamu dengar X**, Terakhir diputar, Lagu favorit — dibangun dari favorit dan riwayat akunmu sendiri.
 
 ### Search
 - Saran otomatis saat mengetik
@@ -71,7 +71,7 @@ Di **Pengaturan → Spotify** kamu bisa menghubungkan akun Spotify sendiri supay
 - Tangga lagu, playlist genre, artis teratas
 
 ### Library
-Tanpa login, tersimpan di perangkat ini.
+Tersimpan di akun Azusa kamu, sinkron antar perangkat.
 
 | Tab | Isi |
 | --- | --- |

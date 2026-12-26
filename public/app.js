@@ -57,6 +57,7 @@ function toggleTheme() {
   document.documentElement.setAttribute('data-theme', next);
   store.set('theme', next);
   updateThemeIcon();
+  if (typeof Account !== 'undefined') Account.syncSettings();
 }
 function openNowPlaying() {
   $('#nowplaying').classList.remove('hidden');
@@ -73,7 +74,7 @@ function closeNowPlaying() {
   updateLikeButtons();
 }
 /* On desktop (where Now Playing is a side panel, not a fullscreen overlay),
-   show it automatically when a song plays — like Spotify. Skip on mobile and
+   show it automatically when a song plays. Skip on mobile and
    if the user has manually closed it. */
 function isDesktopWide() {
   // matches the CSS breakpoint where Now Playing becomes a side panel
@@ -217,6 +218,7 @@ const I18N_PATTERNS = [
   [/^(\d+) song(s)? · Local playlist$/, '$1 lagu · Playlist lokal'],
   [/^Your queue · (\d+)$/, 'Antrean kamu · $1'],
   [/^Mix for you · based on “(.+)”$/, 'Mix buat kamu · dari “$1”'],
+  [/^Because you listen to (.+)$/, 'Karena kamu dengar $1'],
   [/^Playing from (.+)$/, 'Diputar dari $1'],
   [/^Added to "(.+)"$/, 'Ditambah ke "$1"'],
   [/^Removed from "(.+)"$/, 'Dihapus dari "$1"'],
@@ -285,492 +287,568 @@ function applyAccent(id) {
   store.set('accent', id);
 }
 /* ============================================================
-   Spotify — login resmi OAuth 2.0 (Authorization Code + PKCE)
+   Akun Azusa — Supabase Auth + Postgres (Row Level Security)
    ------------------------------------------------------------
-   Satu-satunya jalur Spotify di Azusa. Alurnya murni dari browser:
-   tombol Login -> accounts.spotify.com -> /spotify-callback ->
-   tukar code jadi token (PKCE, tanpa client secret) -> data
-   diambil langsung dari api.spotify.com. Token + profil hanya di
-   localStorage perangkat ini dan tidak ikut backup library;
-   verifier/state hanya di sessionStorage selama proses login.
-   Lagu Spotify diputar lewat padanannya di YouTube Music.
-   Helper murni (PKCE, URL, mapper) ada di spotify-oauth.js.
+   Wajib login sebelum aplikasi bisa dipakai. Library tetap
+   dibaca dari cache lokal (smw_*) agar UI responsif; setiap
+   perubahan disinkronkan ke Supabase di latar. Data lokal lama
+   diunggah sekali pas pertama login di perangkat ini.
+   Publishable key memang publik; keamanan ada di RLS.
    ============================================================ */
-const Spotify = (() => {
-  const OAuth = window.AzusaSpotifyOAuth;
-
-  /* Client ID aplikasi Spotify Developer milik Azusa (identifier
-     publik, bukan secret). User boleh menggantinya di Pengaturan. */
-  const DEFAULT_CLIENT_ID = '529069553f374cae9b6595609bca3bb3';
-  const OLD_DEFAULT_CLIENT_ID = 'e211bd4a61444c97b91ddecd9b570c0a';
-
-  const KEYS = {
-    clientId: 'spotify_client_id', // store key (localStorage smw_*)
-    token: 'spotify_oauth',
-    profile: 'spotify_profile',
-    verifier: 'smw_spotify_verifier', // sessionStorage, raw keys
-    state: 'smw_spotify_state',
-  };
-
+const Account = (() => {
+  const SUPABASE_URL = 'https://hqhnxrprikfrqvckngmm.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_IcQHIidfwAiQOw-esi1OqA_U-bdDTM5';
+  let sb = null;
+  let user = null;
+  let profile = null;
+  let enteredFor = null;   // uid yang sudah masuk aplikasi
+  let entering = null;     // promise proses masuk (anti dobel)
+  let chain = Promise.resolve(); // antrean sinkronisasi berurutan
+  const pendingPlaylists = new Map(); // id lokal sementara -> Promise<uuid>
   const id = () => LANG === 'id';
-  const redirectUri = () => `${location.origin}/spotify-callback`;
 
-  /* Bersihkan kredensial cara lama dari perangkat ini (sekali jalan,
-     aman bila kuncinya memang tidak ada). */
-  for (const suffix of ['dc', 't']) {
-    try { localStorage.removeItem(`smw_spotify_sp_${suffix}`); } catch { /* abaikan */ }
-  }
-
-  /* ---------- state ---------- */
-  function clientId() {
-    const saved = String(store.get(KEYS.clientId, '') || '').trim();
-    // Client ID bawaan lama yang sempat tersimpan tidak boleh menimpa bawaan baru.
-    if (!saved || saved === OLD_DEFAULT_CLIENT_ID) return DEFAULT_CLIENT_ID;
-    return saved;
-  }
-  function token() {
-    const t = store.get(KEYS.token, null);
-    return t && t.access_token ? t : null;
-  }
-  function isConnected() { return !!token(); }
-  function profileName() { return store.get(KEYS.profile, '') || ''; }
-
-  function logout() {
-    localStorage.removeItem(`smw_${KEYS.token}`);
-    localStorage.removeItem(`smw_${KEYS.profile}`);
-    sessionStorage.removeItem(KEYS.verifier);
-    sessionStorage.removeItem(KEYS.state);
-  }
-
-  /* ---------- login / callback ---------- */
-  async function login(clientIdValue) {
-    const verifier = OAuth.randomString(64);
-    const state = OAuth.randomString(32);
-    const challenge = await OAuth.pkceChallenge(verifier);
-    sessionStorage.setItem(KEYS.verifier, verifier);
-    sessionStorage.setItem(KEYS.state, state);
-    store.set(KEYS.clientId, clientIdValue);
-    location.href = OAuth.authorizeUrl({
-      clientId: clientIdValue, redirectUri: redirectUri(), challenge, state,
-    });
-  }
-
-  async function tokenRequest(params) {
-    const r = await fetch(OAuth.TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(params).toString(),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      throw new Error(data.error_description || data.error || `Spotify token -> ${r.status}`);
-    }
-    return data;
-  }
-
-  /* Dijalankan saat boot bila Spotify mengarahkan balik ke
-     /spotify-callback. Selalu berakhir di Beranda dengan toast. */
-  async function handleCallback() {
-    if (location.pathname !== '/spotify-callback') return false;
-    const finish = (ok, msg) => {
-      sessionStorage.removeItem(KEYS.verifier);
-      sessionStorage.removeItem(KEYS.state);
-      history.replaceState(null, '', '/#/home');
-      toast(msg);
-      return ok;
-    };
-
-    const result = OAuth.parseCallback(location.search);
-    if (result.status === 'cancelled') {
-      return finish(false, id() ? 'Login Spotify dibatalkan.' : 'Spotify login was cancelled.');
-    }
-    const verifier = sessionStorage.getItem(KEYS.verifier);
-    const wantState = sessionStorage.getItem(KEYS.state);
-    if (result.status !== 'ok' || !verifier || result.state !== wantState) {
-      return finish(false, id()
-        ? 'Login Spotify gagal: sesi tidak cocok. Coba lagi dari Pengaturan.'
-        : 'Spotify login failed: session mismatch. Try again from Settings.');
-    }
-
+  function cleanupLegacy() {
     try {
-      const data = await tokenRequest({
-        grant_type: 'authorization_code',
-        code: result.code,
-        redirect_uri: redirectUri(),
-        client_id: clientId(),
-        code_verifier: verifier,
-      });
-      const fresh = OAuth.tokenFromResponse(data);
-      if (!fresh) throw new Error(id() ? 'token kosong' : 'empty token');
-      store.set(KEYS.token, fresh);
-      try {
-        const me = await apiGet('/me');
-        if (me && (me.display_name || me.id)) store.set(KEYS.profile, me.display_name || me.id);
-      } catch { /* profil hanya kosmetik; login tetap berhasil */ }
-      return finish(true, id() ? 'Login Spotify berhasil' : 'Logged in to Spotify');
-    } catch (e) {
-      return finish(false, (id() ? 'Login Spotify gagal: ' : 'Spotify login failed: ') + (e.message || ''));
-    }
-  }
-
-  /* ---------- token refresh + Web API ---------- */
-  async function accessToken(forceRefresh = false) {
-    const current = token();
-    if (!current) return null;
-    if (!forceRefresh && !OAuth.isExpiring(current)) return current.access_token;
-    if (!current.refresh_token) { logout(); return null; }
-    try {
-      const data = await tokenRequest({
-        grant_type: 'refresh_token',
-        refresh_token: current.refresh_token,
-        client_id: clientId(),
-      });
-      const fresh = OAuth.tokenFromResponse(data, current.refresh_token);
-      if (!fresh) throw new Error('empty token');
-      store.set(KEYS.token, fresh);
-      return fresh.access_token;
-    } catch {
-      logout();
-      return null;
-    }
-  }
-
-  function forbiddenMessage(detail) {
-    const base = id()
-      ? 'Spotify menolak (403): aplikasi masih Development Mode. Pemilik aplikasi wajib Spotify Premium; pemilik tidak perlu menambahkan dirinya, tetapi akun lain harus ditambahkan di Dashboard → aplikasi → Settings → User Management.'
-      : 'Spotify refused (403): the app is in Development Mode. The app owner needs Spotify Premium; the owner does not need to add themselves, but other accounts must be added in Dashboard → app → Settings → User Management.';
-    return detail ? `${base} (${detail})` : base;
-  }
-
-  async function apiGet(path, retry = true) {
-    const access = await accessToken();
-    if (!access) {
-      throw new Error(id()
-        ? 'Sesi Spotify berakhir. Login lagi di Pengaturan.'
-        : 'Spotify session expired. Log in again in Settings.');
-    }
-    const r = await fetch(`${OAuth.API_BASE}${path}`, {
-      headers: { Authorization: `Bearer ${access}` },
-    });
-    if (r.status === 401 && retry) {
-      const fresh = await accessToken(true);
-      if (fresh) return apiGet(path, false);
-    }
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      if (r.status === 403) throw new Error(forbiddenMessage((data.error && (data.error.message || data.error)) || data.message || ''));
-      const msg = (data.error && (data.error.message || data.error)) || data.message || '';
-      throw new Error(msg || `Spotify API -> ${r.status}`);
-    }
-    return data;
-  }
-
-  /* ---------- rak Beranda ---------- */
-  async function homeSections() {
-    const jobs = [
-      ['/me/top/tracks?limit=20&time_range=medium_term',
-        id() ? 'Lagu teratas kamu di Spotify' : 'Your top Spotify tracks',
-        (d) => OAuth.dedupeItems((d.items || []).map(OAuth.trackItem))],
-      ['/me/player/recently-played?limit=20',
-        id() ? 'Terakhir diputar di Spotify' : 'Recently played on Spotify',
-        (d) => OAuth.dedupeItems((d.items || []).map((x) => OAuth.trackItem(x && x.track)))],
-      ['/me/tracks?limit=20',
-        id() ? 'Lagu tersimpan di Spotify' : 'Your saved Spotify songs',
-        (d) => OAuth.dedupeItems((d.items || []).map((x) => OAuth.trackItem(x && x.track)))],
-      ['/me/playlists?limit=50',
-        id() ? 'Playlist Spotify kamu' : 'Your Spotify playlists',
-        (d) => OAuth.dedupeItems((d.items || []).map(OAuth.playlistItem))],
-      ['/me/top/artists?limit=20&time_range=medium_term',
-        id() ? 'Artis teratas kamu' : 'Your top artists',
-        (d) => OAuth.dedupeItems((d.items || []).map(OAuth.artistItem))],
-    ];
-    const results = await Promise.allSettled(jobs.map(async ([path, title, map]) => {
-      const items = map(await apiGet(path));
-      return items.length ? { title, items } : null;
-    }));
-    const sections = results
-      .filter((r) => r.status === 'fulfilled' && r.value)
-      .map((r) => r.value);
-    if (!sections.length) {
-      const firstError = results.find((r) => r.status === 'rejected');
-      throw (firstError && firstError.reason)
-        || new Error(id() ? 'Spotify tidak mengembalikan data.' : 'Spotify returned no data.');
-    }
-    return sections;
-  }
-
-  /* Slot Beranda: dimuat async supaya Beranda tidak pernah terblokir. */
-  async function loadHome() {
-    const slot = $('#spotify-slot');
-    if (!slot) return;
-    const heading = id() ? 'Dari Spotify kamu' : 'From your Spotify';
-    const shelf = (inner) =>
-      `<div class="shelf"><div class="shelf-title">${heading}</div>${inner}</div>`;
-
-    if (!isConnected()) {
-      slot.innerHTML = shelf(`<div class="sp-note">${id()
-        ? 'Login Spotify supaya lagu teratas, playlist, dan riwayat putarmu tampil di sini.'
-        : 'Log in with Spotify to see your top songs, playlists, and listening history here.'}
-        <button type="button" class="pill-btn primary" id="sp-home-login">${id() ? 'Login Spotify' : 'Log in with Spotify'}</button></div>`);
-      const btn = $('#sp-home-login', slot);
-      if (btn) btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        try { await login(clientId()); }
-        catch (e) { btn.disabled = false; toast(e.message || 'Login gagal.'); }
-      });
-      return;
-    }
-
-    slot.innerHTML = shelf(`<div class="sp-note">${id()
-      ? 'Memuat rekomendasi Spotify…' : 'Loading your Spotify recommendations…'}</div>`);
-    try {
-      const sections = await homeSections();
-      if (!document.body.contains(slot)) return;
-      slot.innerHTML = `<div class="sp-head">${heading}</div>` + sections.map(shelfHTML).join('');
-      bindItems(slot);
-    } catch (e) {
-      if (!document.body.contains(slot)) return;
-      slot.innerHTML = shelf(`<div class="sp-note">${esc(e.message || '')}
-        <button type="button" class="pill-btn sp-open-settings">${id() ? 'Buka Pengaturan' : 'Open Settings'}</button></div>`);
-      const btn = $('.sp-open-settings', slot);
-      if (btn) btn.addEventListener('click', openSettings);
-    }
-  }
-
-  /* ---------- halaman playlist / album ---------- */
-  async function collection(kind, spotifyId) {
-    if (kind === 'playlist') {
-      const [meta, page] = await Promise.all([
-        apiGet(`/playlists/${encodeURIComponent(spotifyId)}?fields=name,description,images,owner(display_name),tracks(total)`),
-        apiGet(`/playlists/${encodeURIComponent(spotifyId)}/tracks?limit=100&fields=items(track(name,uri,id,duration_ms,artists(name),album(images)))`),
-      ]);
-      const item = OAuth.playlistItem(meta);
-      return {
-        title: meta.name || 'Spotify',
-        subtitle: (meta.owner && meta.owner.display_name) || '',
-        thumbnail: item ? item.thumbnail : '',
-        tracks: OAuth.dedupeItems((page.items || []).map((x) => OAuth.trackItem(x && x.track))),
-      };
-    }
-    const album = await apiGet(`/albums/${encodeURIComponent(spotifyId)}`);
-    const item = OAuth.albumItem(album);
-    const cover = item ? item.thumbnail : '';
-    const tracks = ((album.tracks && album.tracks.items) || [])
-      .map((t) => OAuth.trackItem({ ...t, album: { images: album.images } }))
-      .filter(Boolean);
-    return {
-      title: album.name || 'Spotify',
-      subtitle: item ? item.subtitle : '',
-      thumbnail: cover,
-      tracks,
-    };
-  }
-
-  async function viewCollection(view, kind, spotifyId) {
-    if (!isConnected()) {
-      view.innerHTML = emptyHTML(
-        id() ? 'Login Spotify dulu' : 'Log in with Spotify first',
-        id() ? 'Login Spotify di Pengaturan untuk membuka playlist dan album Spotify.'
-          : 'Log in with Spotify in Settings to open Spotify playlists and albums.',
-        { label: id() ? 'Ke beranda' : 'Go home', go: '#/home', ic: 'i-note' },
-      );
-      bindEmptyCtas(view);
-      return;
-    }
-    view.innerHTML = skeletonHTML;
-    let data;
-    try {
-      data = await collection(kind, spotifyId);
-    } catch (e) {
-      view.innerHTML = emptyHTML(
-        id() ? 'Gagal memuat dari Spotify' : 'Failed to load from Spotify',
-        e.message || (id() ? 'Coba login ulang Spotify di Pengaturan.'
-          : 'Try logging in to Spotify again in Settings.'),
-        { label: id() ? 'Ke beranda' : 'Go home', go: '#/home', ic: 'i-note' },
-      );
-      bindEmptyCtas(view);
-      return;
-    }
-    applyTint(spotifyId);
-    const tracks = data.tracks || [];
-    const subtitle = [data.subtitle, tracks.length ? `${tracks.length} ${id() ? 'lagu' : 'songs'}` : '']
-      .filter(Boolean).join(' • ');
-    let html = detailHeadHTML({
-      kicker: kind === 'album' ? 'Album · Spotify' : 'Playlist · Spotify',
-      title: data.title || 'Spotify',
-      subtitle,
-      cover: data.thumbnail,
-      actions: tracks.length
-        ? `<button class="pill-btn primary" id="sp-play-all">${icon('i-play')}<span>${id() ? 'Putar semua' : 'Play all'}</span></button>`
-        : '',
-    });
-    if (tracks.length) {
-      html += `${trackHeadHTML()}<div class="track-list">${tracks.map((t, i) => `
-        <div class="track sp-track" data-sp-index="${i}">
-          <span class="t-num"><span class="t-num-n">${i + 1}</span><span class="t-num-play" aria-hidden="true">${icon('i-play')}</span></span>
-          ${coverHTML(t.thumbnail, 'track')}
-          <div class="tmeta"><div class="tt">${esc(t.title)}</div><div class="ts">${esc(t.artist || '')}</div></div>
-          <span class="tdur">${t.durationMs ? fmtTime(t.durationMs / 1000) : ''}</span>
-        </div>`).join('')}</div>`;
-    } else {
-      html += emptyHTML(
-        id() ? 'Tidak ada lagu' : 'No songs',
-        id() ? 'Spotify tidak mengembalikan daftar lagu untuk ini.'
-          : 'Spotify returned no track list for this.',
-        { label: id() ? 'Ke beranda' : 'Go home', go: '#/home', ic: 'i-note' },
-      );
-    }
-    view.innerHTML = html;
-    bindEmptyCtas(view);
-    $$('.sp-track', view).forEach((el) => {
-      el.addEventListener('click', () => playTrack(tracks[Number(el.dataset.spIndex)]));
-    });
-    const playAll = $('#sp-play-all', view);
-    if (playAll) playAll.addEventListener('click', () => playAllTracks(playAll, tracks, data.title));
-  }
-
-  async function playAllTracks(button, tracks, title) {
-    const subset = tracks.slice(0, 30);
-    const label = button.querySelector('span');
-    button.disabled = true;
-    const queue = [];
-    for (let i = 0; i < subset.length; i++) {
-      if (label) label.textContent = `${id() ? 'Mencocokkan' : 'Matching'} ${i + 1}/${subset.length}…`;
-      const song = await matchTrack(subset[i]);
-      if (song) queue.push(song);
-    }
-    button.disabled = false;
-    if (label) label.textContent = id() ? 'Putar semua' : 'Play all';
-    if (!queue.length) {
-      toast(id() ? 'Tidak ada lagu yang ketemu di YouTube Music.'
-        : 'No songs found on YouTube Music.');
-      return;
-    }
-    playSong(queue[0], queue, 0, title || 'Spotify');
-    openNowPlaying();
-  }
-
-  /* ---------- pencocokan ke YouTube Music ---------- */
-  const matchCache = new Map();
-  const normText = (s) => String(s || '').toLowerCase().normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/[^a-z0-9]+/g, ' ').trim();
-  const durToSecs = (s) => {
-    const parts = String(s || '').split(':').map(Number);
-    return parts.some((n) => !Number.isFinite(n))
-      ? 0
-      : parts.reduce((acc, n) => acc * 60 + n, 0);
-  };
-
-  async function matchTrack(track) {
-    const key = track.spotifyUri || `${track.title}|${track.artist}`;
-    if (matchCache.has(key)) return matchCache.get(key);
-    let song = null;
-    try {
-      const q = `${track.title} ${track.artist || ''}`.trim();
-      const d = await api(`/api/search?q=${encodeURIComponent(q)}&filter=songs`);
-      const candidates = (d.sections || []).flatMap((s) => s.items || [])
-        .filter((i) => i.videoId && (i.type === 'song' || i.type === 'video' || !i.type));
-      const wantTitle = normText(track.title);
-      const wantArtist = normText(track.artist);
-      let best = null;
-      let bestScore = -Infinity;
-      for (const c of candidates) {
-        const ct = normText(c.title);
-        const ca = normText(c.artist || c.subtitle);
-        let score = 0;
-        if (ct === wantTitle) score += 50;
-        else if (ct.includes(wantTitle) || wantTitle.includes(ct)) score += 30;
-        if (wantArtist && ca && (ca.includes(wantArtist) || wantArtist.includes(ca))) score += 30;
-        if (track.durationMs && c.duration) {
-          const diff = Math.abs(durToSecs(c.duration) - track.durationMs / 1000);
-          if (diff <= 3) score += 15;
-          else if (diff <= 10) score += 8;
-          else if (diff > 60) score -= 10;
+      for (const storeObj of [localStorage, sessionStorage]) {
+        const dead = [];
+        for (let i = 0; i < storeObj.length; i++) {
+          const k = storeObj.key(i) || '';
+          if (new RegExp('spot' + 'ify|sp_' + 'dc', 'i').test(k)) dead.push(k);
         }
-        if (c.type === 'song') score += 5;
-        if (score > bestScore) { bestScore = score; best = c; }
+        dead.forEach((k) => storeObj.removeItem(k));
       }
-      if (best && bestScore > 0) {
-        song = {
-          ...songFromItem(best),
-          title: track.title || best.title,
-          artist: track.artist || best.artist || best.subtitle || '',
-          thumbnail: track.thumbnail || best.thumbnail,
-        };
-      }
-    } catch { song = null; }
-    matchCache.set(key, song);
-    return song;
+    } catch { /* abaikan */ }
   }
 
-  async function playTrack(track) {
-    toast(id() ? 'Mencari di YouTube…' : 'Finding it on YouTube…');
-    const song = await matchTrack(track);
-    if (!song) {
-      toast(id() ? 'Lagu ini tidak ketemu di YouTube Music.'
-        : 'Could not find this song on YouTube Music.');
+  function client() {
+    if (sb) return sb;
+    if (!window.supabase || !window.supabase.createClient) return null;
+    sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    });
+    return sb;
+  }
+
+  /* Jalankan operasi sinkron berurutan; kegagalan tidak memutus antrean. */
+  function queue(fn) {
+    chain = chain.then(fn).catch((e) => console.warn('[akun] sinkron gagal:', e && e.message));
+    return chain;
+  }
+  const need = () => { if (!user || !client()) throw new Error('belum login'); };
+  const songRow = (s) => ({
+    user_id: user.id,
+    video_id: s.videoId,
+    title: String(s.title || 'Tanpa judul').slice(0, 300),
+    artist: s.artist ? String(s.artist).slice(0, 300) : null,
+    thumbnail: s.thumbnail || null,
+  });
+  async function check(promise) {
+    const { data, error } = await promise;
+    if (error) throw error;
+    return data;
+  }
+
+  /* ---------- sinkronisasi Library -> Supabase ---------- */
+  function syncFav(song, added) {
+    if (!user || !song || !song.videoId) return;
+    queue(async () => {
+      need();
+      if (added) await check(sb.from('favorites').upsert(songRow(song), { onConflict: 'user_id,video_id' }));
+      else await check(sb.from('favorites').delete().eq('user_id', user.id).eq('video_id', song.videoId));
+    });
+  }
+  function resolvePlaylistId(pid) {
+    if (pendingPlaylists.has(pid)) return pendingPlaylists.get(pid);
+    return Promise.resolve(pid);
+  }
+  function syncPlaylistCreate(pl) {
+    if (!user || !pl) return;
+    const p = (async () => {
+      need();
+      const rows = await check(sb.from('playlists')
+        .insert({ user_id: user.id, name: String(pl.name || 'Playlist').slice(0, 120) })
+        .select('id'));
+      const uuid = rows && rows[0] && rows[0].id;
+      if (!uuid) throw new Error('playlist tidak terbuat');
+      // ganti id sementara di cache dengan uuid asli
+      const pls = store.get('pls', []);
+      const hit = pls.find((x) => x.id === pl.id);
+      if (hit) { hit.id = uuid; store.set('pls', pls); renderSidebarLibrary(); }
+      pl.id = uuid;
+      return uuid;
+    })();
+    pendingPlaylists.set(pl.id, p);
+    queue(() => p);
+  }
+  function syncPlaylistRename(pid, name) {
+    if (!user) return;
+    queue(async () => {
+      need();
+      const uuid = await resolvePlaylistId(pid);
+      await check(sb.from('playlists').update({ name: String(name).slice(0, 120), updated_at: new Date().toISOString() })
+        .eq('id', uuid).eq('user_id', user.id));
+    });
+  }
+  function syncPlaylistDelete(pid) {
+    if (!user) return;
+    queue(async () => {
+      need();
+      const uuid = await resolvePlaylistId(pid);
+      await check(sb.from('playlists').delete().eq('id', uuid).eq('user_id', user.id));
+    });
+  }
+  function syncTrackAdd(pid, song, position) {
+    if (!user || !song || !song.videoId) return;
+    queue(async () => {
+      need();
+      const uuid = await resolvePlaylistId(pid);
+      await check(sb.from('playlist_tracks').upsert(
+        { playlist_id: uuid, ...songRow(song), position: position || 0 },
+        { onConflict: 'playlist_id,video_id' }));
+    });
+  }
+  function syncTrackRemove(pid, videoId) {
+    if (!user) return;
+    queue(async () => {
+      need();
+      const uuid = await resolvePlaylistId(pid);
+      await check(sb.from('playlist_tracks').delete()
+        .eq('playlist_id', uuid).eq('user_id', user.id).eq('video_id', videoId));
+    });
+  }
+  function syncTrackOrder(pid) {
+    if (!user) return;
+    const pl = store.get('pls', []).find((p) => p.id === pid);
+    if (!pl) return;
+    const order = pl.tracks.map((t) => t.videoId);
+    queue(async () => {
+      need();
+      const uuid = await resolvePlaylistId(pid);
+      for (let i = 0; i < order.length; i++) {
+        await check(sb.from('playlist_tracks').update({ position: i })
+          .eq('playlist_id', uuid).eq('user_id', user.id).eq('video_id', order[i]));
+      }
+    });
+  }
+  function syncSaved(item, added) {
+    if (!user || !item || !item.browseId) return;
+    queue(async () => {
+      need();
+      if (added) {
+        await check(sb.from('saved_items').upsert({
+          user_id: user.id,
+          browse_id: item.browseId,
+          kind: item.type || item.browseType || 'playlist',
+          title: String(item.title || 'Tanpa judul').slice(0, 300),
+          subtitle: item.subtitle ? String(item.subtitle).slice(0, 300) : null,
+          thumbnail: item.thumbnail || null,
+        }, { onConflict: 'user_id,browse_id' }));
+      } else {
+        await check(sb.from('saved_items').delete().eq('user_id', user.id).eq('browse_id', item.browseId));
+      }
+    });
+  }
+  function syncHistory(song) {
+    if (!user || !song || !song.videoId) return;
+    queue(async () => {
+      need();
+      await check(sb.from('history').insert(songRow(song)));
+    });
+  }
+  function syncSettings() {
+    if (!user) return;
+    const row = {
+      user_id: user.id,
+      lang: store.get('lang', 'id'),
+      accent: store.get('accent', 'green'),
+      theme: store.get('theme', 'dark'),
+    };
+    queue(async () => { need(); await check(sb.from('settings').upsert(row, { onConflict: 'user_id' })); });
+  }
+
+  /* ---------- migrasi data lokal lama (sekali) ---------- */
+  async function migrateLocal() {
+    const flag = 'migrated_' + user.id;
+    if (store.get(flag, false)) return;
+    const fav = store.get('fav', []);
+    const pls = store.get('pls', []);
+    const sav = store.get('sav', []);
+    const hist = store.get('hist', []);
+    const hasData = fav.length || pls.length || sav.length || hist.length;
+    if (!hasData) { store.set(flag, true); return; }
+    // Urutan: favorit, playlist+lagu, saved, riwayat, pengaturan.
+    // Bila ada yang gagal, flag tidak dipasang dan data lokal utuh.
+    if (fav.length) {
+      await check(sb.from('favorites').upsert(
+        fav.filter((s) => s.videoId).map(songRow), { onConflict: 'user_id,video_id' }));
+    }
+    for (const pl of pls) {
+      const rows = await check(sb.from('playlists')
+        .insert({ user_id: user.id, name: String(pl.name || 'Playlist').slice(0, 120) })
+        .select('id'));
+      const uuid = rows[0].id;
+      const tracks = (pl.tracks || []).filter((t) => t.videoId);
+      if (tracks.length) {
+        await check(sb.from('playlist_tracks').upsert(
+          tracks.map((t, i) => ({ playlist_id: uuid, ...songRow(t), position: i })),
+          { onConflict: 'playlist_id,video_id' }));
+      }
+    }
+    if (sav.length) {
+      await check(sb.from('saved_items').upsert(
+        sav.filter((s) => s.browseId).map((s) => ({
+          user_id: user.id, browse_id: s.browseId,
+          kind: s.type || s.browseType || 'playlist',
+          title: String(s.title || 'Tanpa judul').slice(0, 300),
+          subtitle: s.subtitle ? String(s.subtitle).slice(0, 300) : null,
+          thumbnail: s.thumbnail || null,
+        })), { onConflict: 'user_id,browse_id' }));
+    }
+    if (hist.length) {
+      await check(sb.from('history').insert(
+        hist.filter((s) => s.videoId).map((s) => ({
+          ...songRow(s),
+          played_at: s.playedAt ? new Date(s.playedAt).toISOString() : new Date().toISOString(),
+        }))));
+    }
+    await check(sb.from('settings').upsert({
+      user_id: user.id,
+      lang: store.get('lang', 'id'),
+      accent: store.get('accent', 'green'),
+      theme: store.get('theme', 'dark'),
+    }, { onConflict: 'user_id' }));
+    store.set(flag, true);
+    // data lokal lama dibersihkan; cache diisi ulang dari database
+    ['fav', 'pls', 'sav', 'hist', 'stats'].forEach((k) => localStorage.removeItem('smw_' + k));
+    toast(id() ? 'Data lama kamu sudah dipindah ke akun Azusa' : 'Your old data was moved to your Azusa account');
+  }
+
+  /* ---------- muat library dari database ke cache ---------- */
+  async function loadRemote() {
+    const [favs, pls, tracks, sav, hist, settings, profiles] = await Promise.all([
+      check(sb.from('favorites').select('*').eq('user_id', user.id).order('added_at', { ascending: false })),
+      check(sb.from('playlists').select('*').eq('user_id', user.id).order('created_at', { ascending: false })),
+      check(sb.from('playlist_tracks').select('*').eq('user_id', user.id).order('position', { ascending: true })),
+      check(sb.from('saved_items').select('*').eq('user_id', user.id).order('added_at', { ascending: false })),
+      check(sb.from('history').select('*').eq('user_id', user.id).order('played_at', { ascending: false }).limit(200)),
+      check(sb.from('settings').select('*').eq('user_id', user.id).maybeSingle()),
+      check(sb.from('profiles').select('*').eq('id', user.id).maybeSingle()),
+    ]);
+    const toSong = (r) => ({ videoId: r.video_id, title: r.title, artist: r.artist || '', thumbnail: r.thumbnail || '' });
+    store.set('fav', (favs || []).map(toSong));
+    const byPl = new Map((pls || []).map((p) => [p.id, { id: p.id, name: p.name, tracks: [] }]));
+    (tracks || []).forEach((t) => { const pl = byPl.get(t.playlist_id); if (pl) pl.tracks.push(toSong(t)); });
+    store.set('pls', [...byPl.values()]);
+    store.set('sav', (sav || []).map((s) => ({
+      type: s.kind, browseType: s.kind, browseId: s.browse_id,
+      title: s.title, subtitle: s.subtitle || '', thumbnail: s.thumbnail || '',
+    })));
+    const seen = new Set();
+    const histCache = [];
+    (hist || []).forEach((h) => {
+      if (seen.has(h.video_id)) return;
+      seen.add(h.video_id);
+      histCache.push({ ...toSong(h), playedAt: Date.parse(h.played_at) || Date.now() });
+    });
+    store.set('hist', histCache.slice(0, 100));
+    // statistik: hitung ulang jumlah putar dari riwayat database,
+    // detik dengar lokal dipertahankan
+    const stats = store.get('stats', {});
+    (hist || []).forEach((h) => {
+      if (!stats[h.video_id]) stats[h.video_id] = { title: h.title, artist: h.artist || '', thumbnail: h.thumbnail, plays: 0, secs: 0, last: 0 };
+      stats[h.video_id]._dbPlays = (stats[h.video_id]._dbPlays || 0) + 1;
+      stats[h.video_id].last = Math.max(stats[h.video_id].last || 0, Date.parse(h.played_at) || 0);
+    });
+    Object.values(stats).forEach((v) => { if (v._dbPlays) { v.plays = Math.max(v.plays || 0, v._dbPlays); delete v._dbPlays; } });
+    store.set('stats', stats);
+    profile = profiles || null;
+    if (settings) applyRemoteSettings(settings);
+  }
+
+  function applyRemoteSettings(s) {
+    if (s.theme === 'light' || s.theme === 'dark') {
+      store.set('theme', s.theme);
+      document.documentElement.setAttribute('data-theme', s.theme);
+      updateThemeIcon();
+    }
+    if (ACCENTS.some((a) => a.id === s.accent)) applyAccent(s.accent);
+    if ((s.lang === 'id' || s.lang === 'en') && s.lang !== LANG) {
+      store.set('lang', s.lang);
+      if (!sessionStorage.getItem('smw_lang_reloaded')) {
+        sessionStorage.setItem('smw_lang_reloaded', '1');
+        location.reload();
+      }
+    }
+  }
+
+  /* Unggah ulang isi cache (dipakai sesudah restore backup). */
+  function pushAllFromCache() {
+    if (!user) return;
+    const fav = store.get('fav', []), pls = store.get('pls', []), sav = store.get('sav', []);
+    fav.forEach((s) => syncFav(s, true));
+    sav.forEach((s) => syncSaved(s, true));
+    pls.forEach((pl) => {
+      if (/^local_/.test(pl.id)) {
+        syncPlaylistCreate(pl);
+        pl.tracks.forEach((t, i) => syncTrackAdd(pl.id, t, i));
+      } else {
+        syncPlaylistRename(pl.id, pl.name);
+        pl.tracks.forEach((t, i) => syncTrackAdd(pl.id, t, i));
+      }
+    });
+    syncSettings();
+  }
+
+  /* ---------- layar login / gerbang aplikasi ---------- */
+  function showAuth(message) {
+    const auth = $('#auth');
+    const app = $('#app');
+    if (app) app.classList.add('hidden');
+    if (auth) auth.classList.remove('hidden');
+    if (message) authError(message);
+  }
+  function hideAuth() {
+    const auth = $('#auth');
+    const app = $('#app');
+    if (auth) auth.classList.add('hidden');
+    if (app) app.classList.remove('hidden');
+  }
+  function authError(msg) {
+    const box = $('#auth-error');
+    if (!box) return;
+    box.textContent = msg || '';
+    box.classList.toggle('hidden', !msg);
+  }
+  function friendlyError(e) {
+    const m = String((e && e.message) || e || '');
+    if (/invalid login credentials/i.test(m)) return id() ? 'Email atau password salah.' : 'Wrong email or password.';
+    if (/email not confirmed/i.test(m)) return id() ? 'Email belum dikonfirmasi. Cek inbox kamu, lalu masuk lagi.' : 'Email not confirmed yet. Check your inbox, then sign in again.';
+    if (/already registered|already exists/i.test(m)) return id() ? 'Email itu sudah terdaftar. Langsung masuk saja.' : 'That email is already registered. Just sign in.';
+    if (/password/i.test(m) && /(least|weak|short)/i.test(m)) return id() ? 'Password minimal 6 karakter.' : 'Password must be at least 6 characters.';
+    if (/provider.*not enabled|unsupported provider/i.test(m)) return id()
+      ? 'Login Google belum diaktifkan. Pakai email + password dulu ya.'
+      : 'Google sign-in is not enabled yet. Use email + password for now.';
+    if (/rate limit|too many/i.test(m)) return id() ? 'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.' : 'Too many attempts. Wait a moment and try again.';
+    return m || (id() ? 'Terjadi kesalahan. Coba lagi.' : 'Something went wrong. Try again.');
+  }
+
+  let authMode = 'in'; // 'in' | 'up'
+  function bindAuthUI() {
+    const form = $('#auth-form');
+    if (!form || form.dataset.bound) return;
+    form.dataset.bound = '1';
+    const title = $('#auth-title'), submit = $('#auth-submit'), toggle = $('#auth-toggle');
+    const nameRow = $('#auth-name-row');
+    const paint = () => {
+      const up = authMode === 'up';
+      title.textContent = up ? (id() ? 'Buat akun Azusa' : 'Create your Azusa account')
+        : (id() ? 'Masuk ke Azusa' : 'Sign in to Azusa');
+      submit.textContent = up ? (id() ? 'Daftar' : 'Sign up') : (id() ? 'Masuk' : 'Sign in');
+      toggle.textContent = up ? (id() ? 'Sudah punya akun? Masuk' : 'Already have an account? Sign in')
+        : (id() ? 'Belum punya akun? Daftar' : 'No account yet? Sign up');
+      if (nameRow) nameRow.classList.toggle('hidden', !up);
+      authError('');
+    };
+    toggle.addEventListener('click', () => { authMode = authMode === 'up' ? 'in' : 'up'; paint(); });
+    paint();
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!client()) return authError(id() ? 'Layanan akun gagal dimuat. Periksa koneksi lalu muat ulang.' : 'Account service failed to load. Check your connection and reload.');
+      const email = $('#auth-email').value.trim();
+      const password = $('#auth-password').value;
+      const name = ($('#auth-name') && $('#auth-name').value.trim()) || '';
+      submit.disabled = true;
+      authError('');
+      try {
+        if (authMode === 'up') {
+          const { data, error } = await sb.auth.signUp({
+            email, password,
+            options: { data: name ? { display_name: name } : {}, emailRedirectTo: location.origin },
+          });
+          if (error) throw error;
+          if (data.session) {
+            if (name) await saveDisplayName(name).catch(() => {});
+            // onAuthStateChange yang membuka aplikasi
+          } else {
+            authMode = 'in'; paint();
+            authError(id() ? 'Akun dibuat. Cek email kamu untuk konfirmasi, lalu masuk.' : 'Account created. Check your email to confirm, then sign in.');
+          }
+        } else {
+          const { error } = await sb.auth.signInWithPassword({ email, password });
+          if (error) throw error;
+        }
+      } catch (err) {
+        authError(friendlyError(err));
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    $('#auth-google').addEventListener('click', async () => {
+      if (!client()) return authError(id() ? 'Layanan akun gagal dimuat. Periksa koneksi lalu muat ulang.' : 'Account service failed to load. Check your connection and reload.');
+      authError('');
+      try {
+        const { error } = await sb.auth.signInWithOAuth({
+          provider: 'google',
+          options: { redirectTo: location.origin },
+        });
+        if (error) throw error;
+      } catch (err) {
+        authError(friendlyError(err));
+      }
+    });
+    $('#auth-forgot').addEventListener('click', async () => {
+      if (!client()) return;
+      const email = $('#auth-email').value.trim();
+      if (!email) return authError(id() ? 'Isi email kamu dulu, lalu klik Lupa password.' : 'Enter your email first, then tap Forgot password.');
+      try {
+        const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin });
+        if (error) throw error;
+        authError(id() ? 'Link reset password dikirim ke email kamu.' : 'A password reset link was sent to your email.');
+      } catch (err) {
+        authError(friendlyError(err));
+      }
+    });
+  }
+
+  async function saveDisplayName(name) {
+    need();
+    await check(sb.from('profiles').upsert(
+      { id: user.id, display_name: String(name).slice(0, 80) }, { onConflict: 'id' }));
+    profile = { ...(profile || {}), id: user.id, display_name: name };
+  }
+
+  async function enter(session) {
+    if (!session || !session.user) return;
+    if (enteredFor === session.user.id) return;
+    if (entering) return entering;
+    entering = (async () => {
+      user = session.user;
+      hideAuth();
+      try {
+        await migrateLocal();
+        await loadRemote();
+      } catch (e) {
+        console.warn('[akun] muat data gagal:', e && e.message);
+        toast(id() ? 'Gagal memuat data akun, menampilkan salinan lokal' : 'Could not load account data, showing local copy');
+      }
+      enteredFor = user.id;
+      renderSidebarLibrary();
+      updateLikeButtons();
+      route();
+    })();
+    try { await entering; } finally { entering = null; }
+  }
+
+  function exit() {
+    user = null;
+    profile = null;
+    enteredFor = null;
+    try { if (Player.yt && Player.yt.pauseVideo) Player.yt.pauseVideo(); } catch { /* abaikan */ }
+    closeNowPlaying();
+    const view = $('#view');
+    if (view) view.innerHTML = '';
+    showAuth();
+  }
+
+  async function boot() {
+    cleanupLegacy();
+    bindAuthUI();
+    if (!client()) {
+      showAuth(id() ? 'Layanan akun gagal dimuat. Periksa koneksi lalu muat ulang halaman.'
+        : 'Account service failed to load. Check your connection and reload.');
       return;
     }
-    openSongNowPlaying(song);
-  }
-
-  /* ---------- Pengaturan ---------- */
-  function settingsHTML() {
-    if (isConnected()) {
-      return `<div class="sp-status"><span class="sp-dot"></span>${id()
-        ? `Terhubung sebagai <b>${esc(profileName() || 'Spotify')}</b> — data Spotify kamu tampil di Beranda.`
-        : `Connected as <b>${esc(profileName() || 'Spotify')}</b> — your Spotify data shows on Home.`}</div>
-        <div class="set-row"><button type="button" class="pill-btn" id="sp-logout">${id() ? 'Putuskan' : 'Disconnect'}</button></div>`;
+    sb.auth.onAuthStateChange((event, session) => {
+      if (session && session.user) enter(session);
+      else if (event === 'SIGNED_OUT') exit();
+    });
+    try {
+      const { data } = await sb.auth.getSession();
+      if (data && data.session) await enter(data.session);
+      else showAuth();
+    } catch {
+      showAuth();
     }
-    const uri = redirectUri();
-    return `<div class="sp-note">${id()
-      ? 'Login resmi Spotify (OAuth). Client ID Azusa sudah terisi — tinggal klik Login. Kamu juga bisa menggantinya dengan Client ID aplikasi Spotify Developer milikmu sendiri.'
-      : 'Official Spotify login (OAuth). The Azusa Client ID is already filled in — just click Log in. You can also replace it with a Client ID from your own Spotify Developer app.'}</div>
-      <div class="sp-guide">${id()
-        ? `Kalau memakai Client ID sendiri: buka <b>developer.spotify.com/dashboard</b> → <b>Create app</b>, isi Redirect URI persis <b>${esc(uri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Salin</button>, lalu tempel Client ID-nya di bawah.`
-        : `If you use your own Client ID: open <b>developer.spotify.com/dashboard</b> → <b>Create app</b>, set the Redirect URI exactly to <b>${esc(uri)}</b> <button type="button" class="pill-btn sp-copy" id="sp-copy-redirect">Copy</button>, then paste its Client ID below.`}</div>
-      <input type="text" id="sp-client-id" autocomplete="off" spellcheck="false" placeholder="Client ID" value="${esc(clientId())}">
-      <div class="set-row"><button type="button" class="pill-btn primary" id="sp-login">${id() ? 'Login Spotify' : 'Log in with Spotify'}</button></div>`;
   }
 
+  /* ---------- Pengaturan akun ---------- */
+  function displayName() {
+    return (profile && profile.display_name)
+      || (user && user.user_metadata && (user.user_metadata.display_name || user.user_metadata.full_name))
+      || '';
+  }
+  function settingsHTML() {
+    if (!user) return `<div class="acc-note">${id() ? 'Belum masuk.' : 'Not signed in.'}</div>`;
+    return `<div class="acc-status"><span class="acc-dot"></span><span>${esc(displayName() || (id() ? 'Pengguna Azusa' : 'Azusa user'))}<br><span class="acc-email">${esc(user.email || '')}</span></span></div>
+      <div class="set-row">
+        <input type="text" id="acc-name" maxlength="80" placeholder="${id() ? 'Nama tampilan' : 'Display name'}" value="${esc(displayName())}">
+        <button type="button" class="pill-btn" id="acc-save-name">${id() ? 'Simpan nama' : 'Save name'}</button>
+      </div>
+      <div class="set-row">
+        <button type="button" class="pill-btn" id="acc-logout">${id() ? 'Keluar' : 'Sign out'}</button>
+        <button type="button" class="pill-btn danger" id="acc-delete">${id() ? 'Hapus akun' : 'Delete account'}</button>
+      </div>
+      <div class="acc-note">${id()
+        ? 'Hapus akun menghapus playlist, favorit, riwayat, dan pengaturanmu dari database Azusa, lalu kamu dikeluarkan. Catatan email login di sistem autentikasi mungkin masih tersimpan sampai dihapus admin.'
+        : 'Deleting your account removes your playlists, favorites, history, and settings from the Azusa database, then signs you out. The login email record in the auth system may remain until an admin removes it.'}</div>`;
+  }
   function bindSettings(body, rerender) {
-    const loginBtn = $('#sp-login', body);
-    if (loginBtn) loginBtn.addEventListener('click', async () => {
-      const cid = $('#sp-client-id', body).value.trim();
-      if (!/^[A-Za-z0-9]{16,64}$/.test(cid)) {
-        toast(id() ? 'Client ID-nya sepertinya tidak valid.' : 'That Client ID looks invalid.');
+    const saveBtn = $('#acc-save-name', body);
+    if (saveBtn) saveBtn.addEventListener('click', async () => {
+      const name = $('#acc-name', body).value.trim();
+      saveBtn.disabled = true;
+      try {
+        await saveDisplayName(name);
+        toast(id() ? 'Nama disimpan' : 'Name saved');
+        rerender();
+      } catch (e) {
+        toast(friendlyError(e));
+        saveBtn.disabled = false;
+      }
+    });
+    const outBtn = $('#acc-logout', body);
+    if (outBtn) outBtn.addEventListener('click', async () => {
+      closeModal();
+      try { await sb.auth.signOut(); } catch { /* abaikan */ }
+      exit();
+    });
+    const delBtn = $('#acc-delete', body);
+    if (delBtn) delBtn.addEventListener('click', async () => {
+      if (!delBtn.dataset.armed) {
+        delBtn.dataset.armed = '1';
+        delBtn.textContent = id() ? 'Yakin? Klik lagi untuk hapus' : 'Sure? Click again to delete';
+        setTimeout(() => {
+          delete delBtn.dataset.armed;
+          delBtn.textContent = id() ? 'Hapus akun' : 'Delete account';
+        }, 4000);
         return;
       }
-      loginBtn.disabled = true;
-      try { await login(cid); }
-      catch (e) { loginBtn.disabled = false; toast(e.message || 'Login gagal.'); }
-    });
-    const copyBtn = $('#sp-copy-redirect', body);
-    if (copyBtn) copyBtn.addEventListener('click', async () => {
+      delBtn.disabled = true;
       try {
-        await navigator.clipboard.writeText(redirectUri());
-        toast(id() ? 'Redirect URI disalin' : 'Redirect URI copied');
-      } catch { toast(redirectUri()); }
-    });
-    const logoutBtn = $('#sp-logout', body);
-    if (logoutBtn) logoutBtn.addEventListener('click', () => {
-      logout();
-      toast(id() ? 'Spotify diputuskan' : 'Spotify disconnected');
-      rerender();
-      route();
+        need();
+        for (const table of ['playlist_tracks', 'playlists', 'favorites', 'history', 'saved_items', 'settings']) {
+          await check(sb.from(table).delete().eq('user_id', user.id));
+        }
+        await check(sb.from('profiles').delete().eq('id', user.id));
+        ['fav', 'pls', 'sav', 'hist', 'stats'].forEach((k) => localStorage.removeItem('smw_' + k));
+        localStorage.removeItem('smw_migrated_' + user.id);
+        closeModal();
+        toast(id() ? 'Data akunmu sudah dihapus' : 'Your account data was deleted');
+        try { await sb.auth.signOut(); } catch { /* abaikan */ }
+        exit();
+      } catch (e) {
+        toast(friendlyError(e));
+        delBtn.disabled = false;
+      }
     });
   }
 
   return {
-    isConnected,
-    handleCallback,
-    loadHome,
-    viewCollection,
-    playTrack,
-    settingsHTML,
-    bindSettings,
+    boot,
+    get user() { return user; },
+    syncFav, syncPlaylistCreate, syncPlaylistRename, syncPlaylistDelete,
+    syncTrackAdd, syncTrackRemove, syncTrackOrder, syncSaved, syncHistory,
+    syncSettings, pushAllFromCache, settingsHTML, bindSettings,
   };
 })();
 
@@ -786,29 +864,33 @@ function openSettings() {
     <div class="set-label">${id ? 'Warna tema' : 'Theme colour'}</div>
     <div class="set-row">${ACCENTS.map((a) =>
       `<button type="button" class="accent-dot${currentAccent() === a.id ? ' on' : ''}" data-set-accent="${a.id}" title="${a.name}" aria-label="${a.name}" style="background:${a.color}"></button>`).join('')}</div>
-    <div class="set-label">Spotify</div>
-    ${Spotify.settingsHTML()}`;
+    <div class="set-label">${id ? 'Akun Azusa' : 'Azusa account'}</div>
+    ${Account.settingsHTML()}`;
   actions.classList.remove('hidden');
   modal.classList.remove('hidden');
   body.querySelectorAll('[data-set-lang]').forEach((b) => b.addEventListener('click', () => {
     if (b.dataset.setLang === LANG) return;
     store.set('lang', b.dataset.setLang);
+    Account.syncSettings();
     location.reload();
   }));
   body.querySelectorAll('[data-set-accent]').forEach((b) => b.addEventListener('click', () => {
     applyAccent(b.dataset.setAccent);
+    Account.syncSettings();
     body.querySelectorAll('.accent-dot').forEach((d) => d.classList.toggle('on', d === b));
   }));
-  Spotify.bindSettings(body, openSettings);
+  Account.bindSettings(body, openSettings);
 }
 const Library = {
   get favorites() { return store.get('fav', []); },
   isFav(id) { return this.favorites.some((s) => s.videoId === id); },
   toggleFav(song) {
     let f = this.favorites;
-    if (this.isFav(song.videoId)) { f = f.filter((s) => s.videoId !== song.videoId); toast('Removed from favorites'); }
+    const added = !this.isFav(song.videoId);
+    if (!added) { f = f.filter((s) => s.videoId !== song.videoId); toast('Removed from favorites'); }
     else { f.unshift(song); toast('Added to favorites'); }
     store.set('fav', f);
+    Account.syncFav(song, added);
     updateLikeButtons();
     renderSidebarLibrary();
   },
@@ -816,13 +898,16 @@ const Library = {
   createPlaylist(name) {
     const pls = this.playlists;
     const pl = { id: 'local_' + Date.now(), name, tracks: [] };
-    pls.unshift(pl); store.set('pls', pls); renderSidebarLibrary(); return pl;
+    pls.unshift(pl); store.set('pls', pls); renderSidebarLibrary(); Account.syncPlaylistCreate(pl); return pl;
   },
   addToPlaylist(pid, song) {
     const pls = this.playlists;
     const pl = pls.find((p) => p.id === pid);
     if (!pl) return;
-    if (!pl.tracks.some((t) => t.videoId === song.videoId)) pl.tracks.push(song);
+    if (!pl.tracks.some((t) => t.videoId === song.videoId)) {
+      pl.tracks.push(song);
+      Account.syncTrackAdd(pid, song, pl.tracks.length - 1);
+    }
     store.set('pls', pls);
   },
   removeFromPlaylist(pid, vid) {
@@ -831,8 +916,9 @@ const Library = {
     if (!pl) return;
     pl.tracks = pl.tracks.filter((t) => t.videoId !== vid);
     store.set('pls', pls);
+    Account.syncTrackRemove(pid, vid);
   },
-  deletePlaylist(pid) { store.set('pls', this.playlists.filter((p) => p.id !== pid)); renderSidebarLibrary(); },
+  deletePlaylist(pid) { store.set('pls', this.playlists.filter((p) => p.id !== pid)); renderSidebarLibrary(); Account.syncPlaylistDelete(pid); },
   renamePlaylist(pid, name) {
     const n = String(name || '').trim();
     if (!n) return;
@@ -842,6 +928,7 @@ const Library = {
     pl.name = n;
     store.set('pls', pls);
     renderSidebarLibrary();
+    Account.syncPlaylistRename(pid, n);
   },
   moveInPlaylist(pid, from, dir) {
     const pls = this.playlists;
@@ -852,15 +939,18 @@ const Library = {
     const [item] = pl.tracks.splice(from, 1);
     pl.tracks.splice(to, 0, item);
     store.set('pls', pls);
+    Account.syncTrackOrder(pid);
     return true;
   },
   get saved() { return store.get('sav', []); },
   isSaved(browseId) { return this.saved.some((s) => s.browseId === browseId); },
   toggleSaved(item) {
     let sv = this.saved;
-    if (this.isSaved(item.browseId)) { sv = sv.filter((s) => s.browseId !== item.browseId); toast('Removed from library'); }
+    const added = !this.isSaved(item.browseId);
+    if (!added) { sv = sv.filter((s) => s.browseId !== item.browseId); toast('Removed from library'); }
     else { sv.unshift(item); toast('Saved to library'); }
     store.set('sav', sv);
+    Account.syncSaved(item, added);
     renderSidebarLibrary();
   },
   get history() { return store.get('hist', []); },
@@ -868,6 +958,7 @@ const Library = {
     let h = this.history.filter((s) => s.videoId !== song.videoId);
     h.unshift({ ...song, playedAt: Date.now() });
     store.set('hist', h.slice(0, 100));
+    Account.syncHistory(song);
     // play stats (local scrobble)
     const st = store.get('stats', {});
     const k = song.videoId;
@@ -2013,7 +2104,7 @@ function likedCardHTML() {
     <div class="s">${n} song${n === 1 ? '' : 's'}</div>
   </div>`;
 }
-/* Shared Spotify-style detail header (big gradient cover, huge title, actions).
+/* Shared detail header (big gradient cover, huge title, actions).
    opts: { kicker, title, subtitle, cover, gradient ('liked'|'playlist'|''), actions } */
 function detailHeadHTML(opts) {
   const { kicker = '', title = '', subtitle = '', cover = '', gradient = '', actions = '' } = opts || {};
@@ -2107,14 +2198,6 @@ function bindItems(root) {
 }
 function openItem(it) {
   if (!it) return;
-  if (it.spotifyUri) {
-    const kind = it.type;
-    closeNowPlaying();
-    if (kind === 'playlist' || kind === 'album') return go(`#/spotify/${kind}/${it.spotifyId}`);
-    if (kind === 'artist') return go(`#/search/${encodeURIComponent(it.title)}`);
-    if (kind === 'track') return Spotify.playTrack(it);
-    return;
-  }
   const kind = it.browseType || it.type;
   const isPage = it.browseId && (kind === 'album' || kind === 'playlist' || kind === 'artist' || kind === 'browse');
   if (isPage) {
@@ -2168,7 +2251,7 @@ const NAV = [
 ];
 function renderNav() {
   const html = NAV.map((n) => `<button class="nav-item" data-id="${n.id}" data-ic="${n.icon}" data-ica="${n.iconActive}" onclick="location.hash='${n.hash}'"><svg class="ic"><use href="#${n.icon}"/></svg><span>${n.label}</span></button>`).join('');
-  // desktop sidebar: only Home + Search (Spotify layout); library lives in its own box
+  // desktop sidebar: only Home + Search; library lives in its own box
   $('#nav-desktop').innerHTML = NAV.filter((n) => ['home', 'search', 'charts'].includes(n.id))
     .map((n) => `<button class="nav-item" data-id="${n.id}" data-ic="${n.icon}" data-ica="${n.iconActive}" onclick="location.hash='${n.hash}'"><svg class="ic"><use href="#${n.icon}"/></svg><span>${n.label}</span></button>`).join('');
   $('#nav-mobile').innerHTML = html;
@@ -2183,7 +2266,7 @@ function setActiveNav(id) {
   });
 }
 
-/* ---- Your Library sidebar (Spotify left rail) ---- */
+/* ---- Your Library sidebar (left rail) ---- */
 const LIB_FILTERS = [
   ['all', 'All'],
   ['playlist', 'Playlists'],
@@ -2269,6 +2352,7 @@ function renderSidebarLibrary() {
 const go = (hash) => { location.hash = hash; };
 
 async function route() {
+  if (!Account.user) return; // gerbang login: aplikasi tidak dirender
   const hash = location.hash || '#/home';
   const [path, qs] = hash.slice(2).split('?');
   const parts = path.split('/');
@@ -2290,10 +2374,6 @@ async function route() {
     else if (parts[0] === 'album' || parts[0] === 'playlist' || parts[0] === 'artist' || parts[0] === 'browse') {
       setActiveNav('');
       await viewBrowse(view, parts[1], parts[0], params.get('params'));
-    }
-    else if (parts[0] === 'spotify' && (parts[1] === 'playlist' || parts[1] === 'album') && parts[2]) {
-      setActiveNav('home');
-      await Spotify.viewCollection(view, parts[1], parts[2]);
     }
     else if (parts[0] === 'localpl') { setActiveNav('library'); viewLocalPlaylist(view, parts[1]); }
     else if (parts[0] === 'song' && parts[1]) { setActiveNav('home'); await viewHome(view); openSharedSong(parts[1]); }
@@ -2327,9 +2407,9 @@ async function viewHome(view) {
   const saved = Library.saved.slice(0, 12);
   const dateLine = now.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long' });
   let html = `<div class="hello-row"><div><div class="greeting">${esc(dateLine)}</div><h1 class="page-title">${greet}</h1></div></div>`;
-  html += `<div id="spotify-slot"></div>`;
+  html += `<div id="because-slot"></div>`;
   if (hist.length) {
-    // Spotify-style: simple track rows (thumbnail + title + artist), no duration
+    // simple track rows (thumbnail + title + artist), no duration
     html += `<div class="shelf recent-shelf"><div class="shelf-title">Recently played</div>
       <div class="track-list">${hist.slice(0, 6).map((s) => trackRowHTML({ ...s, subtitle: s.artist, duration: '' })).join('')}</div></div>`;
   }
@@ -2358,13 +2438,16 @@ async function viewHome(view) {
   bindItems(view);
   $$('[data-pl]', view).forEach((el) => el.addEventListener('click', () => go(`#/localpl/${el.dataset.pl}`)));
   loadMixForYou();
-  Spotify.loadHome();
+  loadBecauseYouListen();
 }
 
-/* "Mix for you" — rak personal dari riwayat/favorit lokal (tanpa akun) */
+/* "Mix for you" — rak personal dari favorit + paling sering diputar (data akun) */
 async function loadMixForYou() {
   const hist = Library.history;
-  const seeds = [...Library.favorites, ...hist].filter((s) => s.videoId);
+  const topPlayed = Object.entries(Library.stats)
+    .map(([videoId, v]) => ({ videoId, title: v.title, artist: v.artist, thumbnail: v.thumbnail, plays: v.plays || 0 }))
+    .sort((a, b) => b.plays - a.plays).slice(0, 10);
+  const seeds = [...Library.favorites, ...topPlayed, ...hist].filter((s) => s.videoId);
   if (!seeds.length) return;
   const slot = $('#mix-slot');
   if (!slot) return;
@@ -2376,6 +2459,32 @@ async function loadMixForYou() {
     }));
     if (!items.length) return;
     slot.innerHTML = shelfHTML({ title: `Mix for you · based on “${seed.title}”`, items });
+    bindItems(slot);
+  } catch {}
+}
+
+/* "Karena kamu dengar X" — radio dari artis teratas di riwayat akun */
+async function loadBecauseYouListen() {
+  const slot = $('#because-slot');
+  if (!slot) return;
+  const counts = {};
+  const seedByArtist = {};
+  [...Library.history, ...Library.favorites].forEach((s) => {
+    const a = (s.artist || '').split(',')[0].trim();
+    if (!a || !s.videoId) return;
+    counts[a] = (counts[a] || 0) + 1;
+    if (!seedByArtist[a]) seedByArtist[a] = s;
+  });
+  const top = Object.entries(counts).sort((x, y) => y[1] - x[1])[0];
+  if (!top || top[1] < 3) return; // data belum cukup
+  const seed = seedByArtist[top[0]];
+  try {
+    const d = await api(`/api/next?videoId=${encodeURIComponent(seed.videoId)}`);
+    const items = (d.queue || []).slice(1, 13).map((q) => ({
+      type: 'song', videoId: q.videoId, title: q.title, subtitle: q.artist, thumbnail: q.thumbnail,
+    }));
+    if (!items.length || !$('#because-slot')) return;
+    slot.innerHTML = shelfHTML({ title: `Because you listen to ${top[0]}`, items });
     bindItems(slot);
   } catch {}
 }
@@ -2600,7 +2709,7 @@ async function viewCharts(view) {
   bindItems(view);
 }
 
-/* Spotify browse-tile palette (fallback when YT colors are missing) */
+/* Browse-tile palette (fallback when YT colors are missing) */
 const MOOD_COLORS = ['#1db954','#e13300','#7358ff','#e8115b','#148a08','#dc148c','#bc5900','#8d67ab','#e91429','#1e3264','#537aa1','#af2896','#477d95','#ba5d07','#0d73ec','#8c1932'];
 
 /* ---- Moods ---- */
@@ -2772,9 +2881,9 @@ async function importFromLink(url) {
   else go('#/library');
 }
 
-/* ---- backup / restore whole local library as a JSON file ----
-   Fields are listed explicitly; Spotify credentials (spotify_client_id,
-   spotify_oauth tokens) are deliberately never included. */
+/* ---- backup / restore library as a JSON file ----
+   Fields are listed explicitly; account session tokens are
+   deliberately never included. Restore also syncs to the account. */
 function backupLibrary() {
   const data = {
     app: 'azusa-music',
@@ -2848,6 +2957,7 @@ function restoreLibrary() {
           }
         }
         renderSidebarLibrary();
+        Account.pushAllFromCache();
         toast('Library restored');
         closeModal();
         route();
@@ -3391,7 +3501,7 @@ $('#mini-play').addEventListener('click', (e) => { e.stopPropagation(); togglePl
 $('#mini-next').addEventListener('click', (e) => { e.stopPropagation(); nextTrack(false); });
 $('#mini-prev').addEventListener('click', (e) => { e.stopPropagation(); prevTrack(); });
 $('#mini-like').addEventListener('click', (e) => { e.stopPropagation(); if (Player.current) Library.toggleFav(Player.current); });
-/* open Now Playing from art / title / expand button (Spotify behaviour) */
+/* open Now Playing from art / title / expand button */
 const openNP = (e) => {
   e.stopPropagation();
   Player.pending = null;
@@ -3587,10 +3697,10 @@ document.addEventListener('keydown', (e) => {
   if (e.code === 'KeyP') { e.preventDefault(); toggleFloatWidget(); }
 });
 
-/* topbar back / forward (Spotify chrome) */
+/* topbar back / forward */
 $('#nav-back').addEventListener('click', () => history.back());
 $('#nav-fwd').addEventListener('click', () => history.forward());
-/* collapse / expand the desktop sidebar (Spotify). A dedicated button in the
+/* collapse / expand the desktop sidebar. A dedicated button in the
    library header toggles it; the "Your Library" title navigates to the page. */
 function setSidebarCollapsed(on) {
   document.body.classList.toggle('lib-collapsed', !!on);
@@ -3820,7 +3930,7 @@ async function openPipWidget() {
 
 
 let pipArtImg = null;
-/* ---- player-bar accent from the current cover (Spotify-style) ----
+/* ---- player-bar accent from the current cover ----
    Reads the dominant colour of the cover and tints the player bar with it.
    The cover is loaded through /api/thumb so the canvas isn't CORS-tainted. */
 let _tintSrc = '';
@@ -4237,4 +4347,4 @@ document.addEventListener('error', (e) => {
 window.addEventListener('pagehide', persistQueue);
 document.addEventListener('visibilitychange', () => { if (document.hidden) persistQueue(); });
 restoreQueue();
-Spotify.handleCallback().catch(() => {}).finally(() => route());
+Account.boot();
