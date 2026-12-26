@@ -1,3 +1,5 @@
+<p align="center"><img src="public/logo.svg" width="96" height="96" alt="Azusa Music logo" /></p>
+
 # Azusa Music
 
 **Pemutar musik web gratis** bergaya Spotify, katalog [YouTube Music](https://music.youtube.com). Tanpa akun.
