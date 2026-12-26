@@ -4848,6 +4848,33 @@ setInterval(() => {
   if (document.hidden) tryPipResume();
 }, 1200);
 
+/* Di aplikasi Android: PiP menampilkan kartu lagu bersih, dan pemutaran
+   dipaksa lanjut saat layar mati (iframe YouTube di-pause sistem). */
+if (navigator.userAgent.includes('AzusaApp')) {
+  Player.floatOn = true;
+  const card = document.createElement('div');
+  card.id = 'app-pip-card';
+  card.innerHTML = '<img alt=""><div class="apc-meta"><div class="apc-title"></div>'
+    + '<div class="apc-artist"></div></div>';
+  document.body.appendChild(card);
+  const syncCard = () => {
+    const art = $('#mini-art'), t = $('#mini-title'), a = $('#mini-artist');
+    if (art && art.src) card.querySelector('img').src = art.src;
+    if (t) card.querySelector('.apc-title').textContent = t.textContent;
+    if (a) card.querySelector('.apc-artist').textContent = a.textContent;
+  };
+  setInterval(syncCard, 1000);
+  window.__azusaPip = (on) => { document.body.classList.toggle('app-pip', !!on); syncCard(); };
+  setInterval(() => {
+    if (!Player.wantPlay || !Player.yt || !Player.ready) return;
+    try {
+      const st = Player.yt.getPlayerState();
+      if (st !== YT.PlayerState.PLAYING && st !== YT.PlayerState.BUFFERING
+          && st !== YT.PlayerState.ENDED) Player.yt.playVideo();
+    } catch {}
+  }, 1000);
+}
+
 
 /* PWA: register a minimal (no-cache) service worker so the app is installable.
    Also clear any legacy 'smw-' caches left by the old service worker. */
