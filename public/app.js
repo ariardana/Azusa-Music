@@ -107,6 +107,94 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('smw_' + k)) ?? d; } catch { return d; } },
   set(k, v) { localStorage.setItem('smw_' + k, JSON.stringify(v)); },
 };
+
+/* ---- validasi data library / backup ----
+   Data dari file backup (atau cache lama) tidak pernah dipercaya
+   mentah: selalu di-rebuild terhadap skema ketat di bawah sebelum
+   disimpan/dipakai. ID playlist hanya UUID server atau local_*,
+   tracks wajib array, angka stats wajib angka, thumbnail hanya
+   http(s). Field tak dikenal dibuang. Ini menutup stored XSS dari
+   backup crafted (id playlist / tracks.length / stats.plays). */
+const BK_CAPS = {
+  fileBytes: 5 * 1024 * 1024,
+  favorites: 10000, playlists: 1000, tracksPerPlaylist: 5000, totalTracks: 50000,
+  history: 500, saved: 10000, stats: 50000,
+};
+const VIDEO_ID_OK = /^[\w-]{6,20}$/;
+const BROWSE_ID_OK = /^[\w-]{2,256}$/;
+const PLAYLIST_ID_OK = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|local_[A-Za-z0-9_-]{1,64})$/i;
+const bkStr = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+const bkNum = (v, max) => {
+  const n = typeof v === 'number' || typeof v === 'string' ? Number(v) : NaN;
+  return Number.isFinite(n) && n > 0 ? Math.min(n, max) : 0;
+};
+const bkThumb = (v) => {
+  const u = bkStr(v, 2048).trim();
+  return /^https?:\/\//i.test(u) ? u : '';
+};
+function cleanSong(s) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+  if (typeof s.videoId !== 'string' || !VIDEO_ID_OK.test(s.videoId)) return null;
+  return {
+    videoId: s.videoId,
+    title: bkStr(s.title, 300),
+    artist: bkStr(s.artist, 300),
+    thumbnail: bkThumb(s.thumbnail),
+    duration: bkStr(typeof s.duration === 'number' ? String(s.duration) : s.duration, 32),
+    artistBrowseId: typeof s.artistBrowseId === 'string' && BROWSE_ID_OK.test(s.artistBrowseId) ? s.artistBrowseId : '',
+    playlistId: typeof s.playlistId === 'string' && BROWSE_ID_OK.test(s.playlistId) ? s.playlistId : '',
+  };
+}
+const cleanSongs = (arr, cap) => (Array.isArray(arr) ? arr.slice(0, cap).map(cleanSong).filter(Boolean) : []);
+function cleanPlaylists(arr) {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set();
+  let totalTracks = 0;
+  return arr.slice(0, BK_CAPS.playlists).map((p, i) => {
+    const src = p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+    let id = typeof src.id === 'string' && PLAYLIST_ID_OK.test(src.id) ? src.id : `local_restored_${i}`;
+    if (seen.has(id)) id = `local_restored_${i}_${seen.size}`;
+    seen.add(id);
+    const room = Math.max(0, Math.min(BK_CAPS.tracksPerPlaylist, BK_CAPS.totalTracks - totalTracks));
+    const tracks = cleanSongs(src.tracks, room);
+    totalTracks += tracks.length;
+    return { id, name: bkStr(src.name, 120) || 'Playlist', tracks };
+  });
+}
+function cleanSaved(arr) {
+  if (!Array.isArray(arr)) return [];
+  const kinds = ['artist', 'album', 'playlist', 'browse'];
+  return arr.slice(0, BK_CAPS.saved).map((it) => {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) return null;
+    if (typeof it.browseId !== 'string' || !BROWSE_ID_OK.test(it.browseId)) return null;
+    const kind = kinds.includes(it.type) ? it.type : kinds.includes(it.browseType) ? it.browseType : 'playlist';
+    const out = {
+      type: kind, browseType: kind, browseId: it.browseId,
+      title: bkStr(it.title, 300), subtitle: bkStr(it.subtitle, 300), thumbnail: bkThumb(it.thumbnail),
+    };
+    if (typeof it.params === 'string' && /^[\w\-+/=]{1,1024}$/.test(it.params)) out.params = it.params;
+    return out;
+  }).filter(Boolean);
+}
+function cleanHistory(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr.slice(0, BK_CAPS.history).map((s) => {
+    const song = cleanSong(s);
+    return song ? { ...song, playedAt: bkNum(s.playedAt, 4102444800000) } : null;
+  }).filter(Boolean);
+}
+function cleanStats(obj) {
+  const out = {};
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const [videoId, v] of Object.entries(obj).slice(0, BK_CAPS.stats)) {
+    if (!VIDEO_ID_OK.test(videoId) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    out[videoId] = {
+      title: bkStr(v.title, 300), artist: bkStr(v.artist, 300), thumbnail: bkThumb(v.thumbnail),
+      plays: bkNum(v.plays, 1e9), secs: bkNum(v.secs, 1e12), last: bkNum(v.last, 4102444800000),
+    };
+  }
+  return out;
+}
 /* ================= bahasa & warna aksen ================= */
 const I18N_ID = {
   'Home': 'Beranda', 'Search': 'Cari', 'Charts': 'Tangga Lagu', 'Your Library': 'Library Kamu',
@@ -431,7 +519,7 @@ const Account = (() => {
       const uuid = rows && rows[0] && rows[0].id;
       if (!uuid) throw new Error('playlist tidak terbuat');
       // ganti id sementara di cache dengan uuid asli
-      const pls = store.get('pls', []);
+      const pls = cleanPlaylists(store.get('pls', []));
       const hit = pls.find((x) => x.id === pl.id);
       if (hit) { hit.id = uuid; store.set('pls', pls); renderSidebarLibrary(); }
       pl.id = uuid;
@@ -478,7 +566,7 @@ const Account = (() => {
   }
   function syncTrackOrder(pid) {
     if (!user) return;
-    const pl = store.get('pls', []).find((p) => p.id === pid);
+    const pl = cleanPlaylists(store.get('pls', [])).find((p) => p.id === pid);
     if (!pl) return;
     const order = pl.tracks.map((t) => t.videoId);
     queue(async () => {
@@ -587,10 +675,10 @@ const Account = (() => {
     if (cacheOwner()) return; // cache sudah milik akun tertentu: bukan warisan
     const flag = 'migrated_' + user.id;
     if (store.get(flag, false)) return;
-    const fav = store.get('fav', []);
-    const pls = store.get('pls', []);
-    const sav = store.get('sav', []);
-    const hist = store.get('hist', []);
+    const fav = cleanSongs(store.get('fav', []), BK_CAPS.favorites);
+    const pls = cleanPlaylists(store.get('pls', []));
+    const sav = cleanSaved(store.get('sav', []));
+    const hist = cleanHistory(store.get('hist', []));
     const hasData = fav.length || pls.length || sav.length || hist.length;
     if (!hasData) { store.set(flag, true); return; }
     // Urutan: favorit, playlist+lagu, saved, riwayat, pengaturan.
@@ -670,7 +758,7 @@ const Account = (() => {
     store.set('hist', histCache.slice(0, 100));
     // statistik: hitung ulang jumlah putar dari riwayat database,
     // detik dengar lokal dipertahankan
-    const stats = cacheOwner() === user.id ? store.get('stats', {}) : {};
+    const stats = cacheOwner() === user.id ? cleanStats(store.get('stats', {})) : {};
     (hist || []).forEach((h) => {
       if (!stats[h.video_id]) stats[h.video_id] = { title: h.title, artist: h.artist || '', thumbnail: h.thumbnail, plays: 0, secs: 0, last: 0 };
       stats[h.video_id]._dbPlays = (stats[h.video_id]._dbPlays || 0) + 1;
@@ -701,7 +789,7 @@ const Account = (() => {
   /* Unggah ulang isi cache (dipakai sesudah restore backup). */
   function pushAllFromCache() {
     if (!user) return;
-    const fav = store.get('fav', []), pls = store.get('pls', []), sav = store.get('sav', []);
+    const fav = cleanSongs(store.get('fav', []), BK_CAPS.favorites), pls = cleanPlaylists(store.get('pls', [])), sav = cleanSaved(store.get('sav', []));
     fav.forEach((s) => syncFav(s, true));
     sav.forEach((s) => syncSaved(s, true));
     pls.forEach((pl) => {
@@ -1151,7 +1239,7 @@ function viewSettings(view) {
   });
 }
 const Library = {
-  get favorites() { return store.get('fav', []); },
+  get favorites() { return cleanSongs(store.get('fav', []), BK_CAPS.favorites); },
   isFav(id) { return this.favorites.some((s) => s.videoId === id); },
   toggleFav(song) {
     let f = this.favorites;
@@ -1163,7 +1251,7 @@ const Library = {
     updateLikeButtons();
     renderSidebarLibrary();
   },
-  get playlists() { return store.get('pls', []); },
+  get playlists() { return cleanPlaylists(store.get('pls', [])); },
   createPlaylist(name) {
     const pls = this.playlists;
     const pl = { id: 'local_' + Date.now(), name, tracks: [] };
@@ -1211,7 +1299,7 @@ const Library = {
     Account.syncTrackOrder(pid);
     return true;
   },
-  get saved() { return store.get('sav', []); },
+  get saved() { return cleanSaved(store.get('sav', [])); },
   isSaved(browseId) { return this.saved.some((s) => s.browseId === browseId); },
   toggleSaved(item) {
     let sv = this.saved;
@@ -1222,23 +1310,23 @@ const Library = {
     Account.syncSaved(item, added);
     renderSidebarLibrary();
   },
-  get history() { return store.get('hist', []); },
+  get history() { return cleanHistory(store.get('hist', [])); },
   pushHistory(song) {
     let h = this.history.filter((s) => s.videoId !== song.videoId);
     h.unshift({ ...song, playedAt: Date.now() });
     store.set('hist', h.slice(0, 100));
     Account.syncHistory(song);
     // play stats (local scrobble)
-    const st = store.get('stats', {});
+    const st = cleanStats(store.get('stats', {}));
     const k = song.videoId;
     if (!st[k]) st[k] = { title: song.title, artist: song.artist || '', thumbnail: song.thumbnail, plays: 0, secs: 0, last: 0 };
     st[k].plays++; st[k].last = Date.now();
     st[k].title = song.title; st[k].thumbnail = song.thumbnail;
     store.set('stats', st);
   },
-  get stats() { return store.get('stats', {}); },
+  get stats() { return cleanStats(store.get('stats', {})); },
   addListenTime(videoId, secs) {
-    const st = store.get('stats', {});
+    const st = cleanStats(store.get('stats', {}));
     if (st[videoId]) { st[videoId].secs += secs; store.set('stats', st); }
   },
 };
@@ -2934,11 +3022,11 @@ function cardHTML(it) {
   </div>`;
 }
 function trackRowHTML(it, playing = false, extraBtn = '') {
-  const qi = it.qi != null ? ` data-qi="${it.qi}"` : '';
-  const pl = it.plId ? ` data-pl="${esc(it.plId)}" data-pi="${it.plIndex}"` : '';
-  const qn = it.qn ? `<span class="q-num">${it.qn}</span>` : '';
+  const qi = it.qi != null ? ` data-qi="${esc(it.qi)}"` : '';
+  const pl = it.plId ? ` data-pl="${esc(it.plId)}" data-pi="${esc(it.plIndex)}"` : '';
+  const qn = it.qn ? `<span class="q-num">${esc(it.qn)}</span>` : '';
   const tn = it.tn != null
-    ? `<span class="t-num"><span class="t-num-n">${it.tn}</span><span class="t-num-play" aria-hidden="true">${icon('i-play')}</span></span>`
+    ? `<span class="t-num"><span class="t-num-n">${esc(it.tn)}</span><span class="t-num-play" aria-hidden="true">${icon('i-play')}</span></span>`
     : '';
   const cls = `track${playing ? ' playing' : ''}${it.qRadio ? ' q-radio' : ''}${it.qn ? ' q-user' : ''}${it.plId ? ' pl-track' : ''}`;
   return `<div class="${cls}"${qi}${pl} data-item='${esc(JSON.stringify(it))}'>
@@ -3179,9 +3267,9 @@ function collectLibraryRows() {
   }
   Library.playlists.forEach((p, i) => rows.push({
     kind: 'playlist', name: p.name, _order: Library.playlists.length - i,
-    html: `<button class="lib-row" data-nav="#/localpl/${p.id}">
+    html: `<button class="lib-row" data-nav="#/localpl/${esc(p.id)}">
       ${coverHTML(p.tracks[0] && p.tracks[0].thumbnail, 'lib')}
-      <span class="lr-meta"><span class="lr-t">${esc(p.name)}</span><br><span class="lr-s">Playlist · ${p.tracks.length} songs</span></span>
+      <span class="lr-meta"><span class="lr-t">${esc(p.name)}</span><br><span class="lr-s">Playlist · ${Array.isArray(p.tracks) ? p.tracks.length : 0} songs</span></span>
     </button>`,
   }));
   Library.saved.forEach((it, i) => rows.push({
@@ -3318,7 +3406,7 @@ async function viewHome(view) {
     html += `<div class="shelf"><div class="shelf-title">Your playlists</div>
       ${carouselHTML(pls.map((p) => `<div class="card" data-pl="${esc(p.id)}">
         <div class="art">${coverHTML(p.tracks[0] && p.tracks[0].thumbnail)}<div class="play-ov">${icon('i-play')}</div></div>
-        <div class="t">${esc(p.name)}</div><div class="s">${p.tracks.length} songs</div>
+        <div class="t">${esc(p.name)}</div><div class="s">${Array.isArray(p.tracks) ? p.tracks.length : 0} songs</div>
       </div>`).join(''))}</div>`;
   }
   if (saved.length) {
@@ -3616,7 +3704,7 @@ async function viewMoods(view) {
 /* ---- Stats (local scrobble) ---- */
 function viewStats(view) {
   const st = Library.stats;
-  const rows = Object.entries(st).map(([videoId, v]) => ({ videoId, ...v }));
+  const rows = Object.entries(st).map(([videoId, v]) => ({ videoId, ...v, plays: bkNum(v && v.plays, 1e9), secs: bkNum(v && v.secs, 1e12), artist: bkStr(v && v.artist, 300) }));
   const totalPlays = rows.reduce((a, r) => a + r.plays, 0);
   const totalMin = Math.round(rows.reduce((a, r) => a + r.secs, 0) / 60);
   // top artists
@@ -3633,13 +3721,13 @@ function viewStats(view) {
       <h1 class="page-title">Listening stats</h1>
     </div></div>
     <div class="stats-cards">
-      <div class="stat-card"><div class="stat-num">${totalPlays}</div><div class="stat-lbl">Total plays</div></div>
-      <div class="stat-card"><div class="stat-num">${totalMin}</div><div class="stat-lbl">Minutes listened</div></div>
+      <div class="stat-card"><div class="stat-num">${esc(totalPlays)}</div><div class="stat-lbl">Total plays</div></div>
+      <div class="stat-card"><div class="stat-num">${esc(totalMin)}</div><div class="stat-lbl">Minutes listened</div></div>
       <div class="stat-card"><div class="stat-num">${rows.length}</div><div class="stat-lbl">Unique songs</div></div>
       <div class="stat-card"><div class="stat-num">${Object.keys(byArtist).length}</div><div class="stat-lbl">Artists</div></div>
     </div>
     ${topArtists.length ? `<div class="shelf"><div class="shelf-title">Top artists</div>
-      ${topArtists.map(([a, n], i) => `<div class="stat-bar-row"><span class="sb-rank">${i + 1}</span><span class="sb-name">${esc(a)}</span><div class="sb-bar"><div style="width:${(n / maxA) * 100}%"></div></div><span class="sb-n">${n}</span></div>`).join('')}</div>` : ''}
+      ${topArtists.map(([a, n], i) => `<div class="stat-bar-row"><span class="sb-rank">${i + 1}</span><span class="sb-name">${esc(a)}</span><div class="sb-bar"><div style="width:${maxA > 0 ? Math.min(100, (bkNum(n, 1e12) / maxA) * 100) : 0}%"></div></div><span class="sb-n">${esc(bkNum(n, 1e12))}</span></div>`).join('')}</div>` : ''}
     ${topSongs.length ? `<div class="shelf"><div class="shelf-title">Most played</div>${trackHeadHTML()}<div class="track-list">
       ${topSongs.map((r, i) => trackRowHTML({ videoId: r.videoId, title: r.title, subtitle: `${r.artist} · ${r.plays} plays · ${Math.round(r.secs / 60)} min`, thumbnail: r.thumbnail, tn: i + 1 })).join('')}</div></div>` : ''}
     ${!rows.length ? emptyHTML('No stats yet', 'Play some music — totals build up as you listen.', { label: 'Browse home', go: '#/home', ic: 'i-chart' }) : ''}`;
@@ -3685,7 +3773,7 @@ function viewLibrary(view, tab) {
         <button class="pill-btn" id="btn-backup">${icon('i-download')}<span>Backup</span></button>
         <button class="pill-btn" id="btn-restore">${icon('i-upload')}<span>Restore</span></button>
       </div>`;
-    const cards = (Library.favorites.length ? likedCardHTML() : '') + pls.map((p) => `<div class="card" data-pl="${p.id}"><div class="art">${coverHTML(p.tracks[0] && p.tracks[0].thumbnail)}<div class="play-ov">${icon('i-play')}</div></div><div class="t">${esc(p.name)}</div><div class="s">${p.tracks.length} songs</div></div>`).join('');
+    const cards = (Library.favorites.length ? likedCardHTML() : '') + pls.map((p) => `<div class="card" data-pl="${esc(p.id)}"><div class="art">${coverHTML(p.tracks[0] && p.tracks[0].thumbnail)}<div class="play-ov">${icon('i-play')}</div></div><div class="t">${esc(p.name)}</div><div class="s">${Array.isArray(p.tracks) ? p.tracks.length : 0} songs</div></div>`).join('');
     body += cards
       ? `<div class="lib-grid">${cards}</div>`
       : emptyHTML('No playlists yet', 'Use New playlist above, or import one from YouTube Music.', { ic: 'i-note' });
@@ -3867,18 +3955,36 @@ function restoreLibrary() {
   inp.onchange = () => {
     const f = inp.files[0];
     if (!f) return;
+    if (f.size > BK_CAPS.fileBytes) { toast('Restore failed: Backup file is too large'); return; }
     const reader = new FileReader();
     reader.onload = () => {
       try {
+        if (typeof reader.result !== 'string' || reader.result.length > BK_CAPS.fileBytes) throw new Error('Backup file is too large');
         const d = JSON.parse(reader.result);
-        if (!d || (d.app !== 'azusa-music' && d.app !== 'rich-music' && d.app !== 'smw')) throw new Error('Not an Azusa Music backup');
+        if (!d || typeof d !== 'object' || Array.isArray(d)
+          || (d.app !== 'azusa-music' && d.app !== 'rich-music' && d.app !== 'smw')) throw new Error('Not an Azusa Music backup');
         const hasLib = Array.isArray(d.favorites) || Array.isArray(d.playlists) || Array.isArray(d.saved) || Array.isArray(d.history);
         if (!hasLib) throw new Error('Backup file is empty or invalid');
-        if (Array.isArray(d.favorites)) store.set('fav', d.favorites);
-        if (Array.isArray(d.playlists)) store.set('pls', d.playlists);
-        if (Array.isArray(d.history)) store.set('hist', d.history);
-        if (Array.isArray(d.saved)) store.set('sav', d.saved);
-        if (d.stats && typeof d.stats === 'object' && !Array.isArray(d.stats)) store.set('stats', d.stats);
+        // Cap jumlah entri sebelum rebuild; file sah versi sekarang
+        // jauh di bawah batas ini (riwayat saja maks 100 di aplikasi).
+        const totalTracks = Array.isArray(d.playlists)
+          ? d.playlists.reduce((n, p) => n + (p && Array.isArray(p.tracks) ? p.tracks.length : 0), 0) : 0;
+        if ((Array.isArray(d.favorites) && d.favorites.length > BK_CAPS.favorites)
+          || (Array.isArray(d.playlists) && (d.playlists.length > BK_CAPS.playlists
+            || d.playlists.some((p) => p && Array.isArray(p.tracks) && p.tracks.length > BK_CAPS.tracksPerPlaylist)
+            || totalTracks > BK_CAPS.totalTracks))
+          || (Array.isArray(d.history) && d.history.length > BK_CAPS.history)
+          || (Array.isArray(d.saved) && d.saved.length > BK_CAPS.saved)
+          || (d.stats && typeof d.stats === 'object' && !Array.isArray(d.stats)
+            && Object.keys(d.stats).length > BK_CAPS.stats)) {
+          throw new Error('Backup file is too large');
+        }
+        // Rebuild terhadap skema ketat; data mentah tidak pernah disimpan.
+        if (Array.isArray(d.favorites)) store.set('fav', cleanSongs(d.favorites, BK_CAPS.favorites));
+        if (Array.isArray(d.playlists)) store.set('pls', cleanPlaylists(d.playlists));
+        if (Array.isArray(d.history)) store.set('hist', cleanHistory(d.history));
+        if (Array.isArray(d.saved)) store.set('sav', cleanSaved(d.saved));
+        if (d.stats && typeof d.stats === 'object' && !Array.isArray(d.stats)) store.set('stats', cleanStats(d.stats));
         if (d.settings && typeof d.settings === 'object') {
           if (d.settings.theme === 'light' || d.settings.theme === 'dark') {
             store.set('theme', d.settings.theme);
@@ -3887,9 +3993,10 @@ function restoreLibrary() {
           }
           if (d.settings.lang === 'id' || d.settings.lang === 'en') store.set('lang', d.settings.lang);
           if (ACCENTS.some((a) => a.id === d.settings.accent)) applyAccent(d.settings.accent);
-          if (typeof d.settings.vol === 'number') {
-            store.set('vol', d.settings.vol);
-            if (d.settings.vol > 0) { Player.muted = false; store.set('muted', false); }
+          if (typeof d.settings.vol === 'number' && Number.isFinite(d.settings.vol)) {
+            const vol = Math.max(0, Math.min(100, d.settings.vol));
+            store.set('vol', vol);
+            if (vol > 0) { Player.muted = false; store.set('muted', false); }
             applyVolumeUI();
           }
           if (typeof d.settings.sb_on === 'boolean') {
@@ -4380,7 +4487,7 @@ function openAddToPlaylist(song) {
   const actions = $('.modal-actions');
   if (actions) actions.classList.remove('hidden');
   $('#modal-title').textContent = 'Add to playlist';
-  const inPlaylist = (p) => p.tracks.some((t) => t.videoId === song.videoId);
+  const inPlaylist = (p) => Array.isArray(p.tracks) && p.tracks.some((t) => t.videoId === song.videoId);
   const render = () => {
     const pls = Library.playlists;
     const liked = Library.isFav(song.videoId);
@@ -4400,9 +4507,9 @@ function openAddToPlaylist(song) {
       </button>
       <div id="pl-pick-list">${pls.map((p) => {
         const cover = p.tracks[0] && p.tracks[0].thumbnail;
-        const n = p.tracks.length;
+        const n = Array.isArray(p.tracks) ? p.tracks.length : 0;
         const has = inPlaylist(p);
-        return `<button type="button" class="modal-row pl-pick${has ? ' in' : ''}" data-id="${p.id}" data-name="${esc(p.name.toLowerCase())}">
+        return `<button type="button" class="modal-row pl-pick${has ? ' in' : ''}" data-id="${esc(p.id)}" data-name="${esc(String(p.name || '').toLowerCase())}">
           ${cover ? `<img class="pl-pick-art" src="${esc(cover)}" alt="">` : `<span class="pl-pick-ph">${icon('i-note')}</span>`}
           <span class="pl-pick-meta"><span class="pl-pick-name">${esc(p.name)}</span><span class="pl-pick-count">${has ? 'Added · ' : ''}${n} song${n === 1 ? '' : 's'}</span></span>
           <span class="pl-check">${has ? icon('i-plus') : ''}</span>

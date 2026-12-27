@@ -9,20 +9,32 @@ a{display:inline-block;background:#1ed760;color:#000;font-weight:700;font-size:1
 // Halaman perantara login Google aplikasi Azusa Music (Rust,
 // package id.web.ariardn.azusamusic). Supabase me-redirect ke sini karena
 // domain ini sudah masuk allowlist Redirect URLs; halaman ini meneruskan
-// parameter (code PKCE di query, atau token di fragment) utuh ke deep link
-// azusa://auth-callback milik aplikasi. Halaman auth-callback.html lama
-// tetap untuk APK pembungkus (package id.web.ariardn.azusa), jangan digabung.
-var parts = [];
-if (location.search && location.search.length > 1) parts.push(location.search.slice(1));
-if (location.hash && location.hash.length > 1) parts.push(location.hash.slice(1));
-var params = parts.join('&');
+// HANYA code PKCE (dan error/error_description) ke deep link
+// azusa://auth-callback milik aplikasi. Token implicit
+// (access_token/refresh_token/expires_at/dll) tidak pernah diteruskan:
+// aplikasi menukar code dengan code_verifier lokalnya. Nilai di-parse
+// lalu di-encode ulang dengan URLSearchParams, jadi '#' atau ';' di
+// input tidak bisa menyuntik bagian #Intent lain. Halaman
+// auth-callback.html lama tetap untuk APK pembungkus
+// (package id.web.ariardn.azusa), jangan digabung.
+var allowed = ['code', 'error', 'error_description'];
+var incoming = [new URLSearchParams(location.search),
+                new URLSearchParams(location.hash.replace(/^#/, ''))];
+var out = new URLSearchParams();
+allowed.forEach(function (key) {
+  for (var i = 0; i < incoming.length; i++) {
+    var v = incoming[i].get(key);
+    if (v) { out.set(key, v); break; }
+  }
+});
+var params = out.toString();
 var target = 'intent://auth-callback?' + params +
   '#Intent;scheme=azusa;package=id.web.ariardn.azusamusic' +
   ';S.browser_fallback_url=' + encodeURIComponent('https://azusa-music.vercel.app/') +
   ';end';
-document.getElementById('back').href = target;
+document.getElementById('back').href = params ? target : 'https://azusa-music.vercel.app/';
 document.getElementById('info').textContent = params
   ? 'Login diterima. Kalau aplikasi tidak terbuka sendiri, ketuk tombol di bawah.'
-  : 'Login tidak membawa data. Coba login lagi dari aplikasi.';
+  : 'Login tidak membawa kode. Coba login lagi dari aplikasi.';
 if (params) setTimeout(function(){ location.href = target; }, 400);
 </script></body></html>

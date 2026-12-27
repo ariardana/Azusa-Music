@@ -43,7 +43,10 @@ const PARAMS_RE = /^[\w\-+/=]{1,1024}$/; // opaque InnerTube params token
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '16kb' }));
+// inflate:false — tidak ada route yang membaca req.body (semua GET),
+// dan body terkompresi tidak boleh mencapai decoder body-parser
+// 2.3.0 (crash proses via trailing bytes sesudah frame gzip valid).
+app.use(express.json({ limit: '16kb', inflate: false }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 /* ---------------- 2. errors / validation helpers ----------------
@@ -1542,6 +1545,9 @@ app.use((err, req, res, next) => {
   }
   if (err && err.type === 'entity.too.large') {
     return res.status(413).json({ error: 'Request body too large' });
+  }
+  if (err && err.type === 'encoding.unsupported') {
+    return res.status(415).json({ error: 'Content encoding not supported' });
   }
   return sendError(res, err);
 });
