@@ -1067,24 +1067,6 @@ function viewSettings(view) {
         </div>
       </section>
       <section class="set-card">
-        <h2 class="set-card-title">Playback</h2>
-        <div class="set-item">
-          <div class="set-item-meta">
-            <div class="set-item-label">Playback</div>
-            <div class="set-item-desc">Background keeps music playing when you leave Chrome or lock the screen. Video uses the YouTube player with Picture-in-Picture.</div>
-          </div>
-          <div class="seg" role="group" aria-label="Playback">
-            ${segBtn('set-playmode', 'audio', 'Background', playMode() === 'audio')}
-            ${segBtn('set-playmode', 'video', 'Video', playMode() === 'video')}
-          </div>
-        </div>
-        <div class="set-item">
-          <div class="set-item-meta">
-            <div class="set-item-desc" id="set-pot-diag">${esc(potDiagText())}</div>
-          </div>
-        </div>
-      </section>
-      <section class="set-card">
         <h2 class="set-card-title">Data</h2>
         <div class="set-item">
           <div class="set-item-meta">
@@ -1139,14 +1121,6 @@ function viewSettings(view) {
     store.set('lang', b.dataset.setLang);
     Account.syncSettings();
     location.reload();
-  }));
-  view.querySelectorAll('[data-set-playmode]').forEach((b) => b.addEventListener('click', () => {
-    setPlayMode(b.dataset.setPlaymode);
-    view.querySelectorAll('[data-set-playmode]').forEach((x) => {
-      const on = x.dataset.setPlaymode === playMode();
-      x.classList.toggle('on', on);
-      x.setAttribute('aria-pressed', on);
-    });
   }));
   $('#set-backup', view).addEventListener('click', openBackupForm);
   $('#set-restore', view).addEventListener('click', openRestoreForm);
@@ -1295,7 +1269,7 @@ const Player = {
   pipResumeTries: 0, // capped retries to resume a background-blocked play from the PiP control
   pending: null, // song shown in Now Playing while previous track keeps playing
   loadId: 0,
-  mode: store.get('play_mode', null) === 'video' ? 'video' : 'audio', // default Latar (proxy VM); pilihan tersimpan dihormati
+  mode: 'video', // pemutaran normal: iframe video selalu (mode Latar/proxy dimatikan)
   engine: 'video', // pemutar yang benar-benar jalan untuk lagu ini (fallback bisa beda)
   audio: null, // elemen <audio> mode latar
   _fallbackFor: null, // videoId yang stream-nya gagal -> iframe untuk lagu itu saja
@@ -1309,7 +1283,7 @@ const Player = {
    Mode Latar: <audio> stream langsung dari /api/stream — tetap jalan
    saat keluar aplikasi / layar mati, tanpa video. Semua kontrol
    lewat helper eng* di bawah agar dua engine berperilaku sama. */
-function playMode() { return Player.mode === 'audio' ? 'audio' : 'video'; }
+function playMode() { return 'video'; } // mode Latar dimatikan; engine audio/proxy dormant
 function nativeAvailable() {
   return navigator.userAgent.includes('AzusaApp')
     && typeof window !== 'undefined' && !!window.AzusaNative;
@@ -1866,14 +1840,13 @@ function startIframe(song, loadId, startAt = 0, autoplay = true) {
 }
 /* Ganti mode di Pengaturan; lagu yang jalan pindah pemutar di posisi sama. */
 function setPlayMode(mode) {
-  const next = mode === 'audio' ? 'audio' : 'video';
+  const next = 'video';
   if (next === Player.mode) { syncPlayModeUI(); return; }
   Player.mode = next;
   store.set('play_mode', next);
   Player._fallbackFor = null;
   syncPlayModeUI();
   updateQualityButton();
-  if (next === 'audio') toast('Background mode is on — no video or floating widget');
   if (Player.current && !Player.cued) {
     const pos = engTime();
     const wasPlaying = engPlaying() || Player.wantPlay;
@@ -2101,7 +2074,7 @@ function restoreQueue() {
   Player.pending = null;
   const s = Player.current;
   if (!s) return false;
-  Player.engine = nativeAvailable() ? 'native' : playMode();
+  Player.engine = playMode();
   syncPlayModeUI();
   if (Player.engine === 'video') {
     const loadId = ++Player.loadId;
@@ -2158,7 +2131,7 @@ function startCurrent(opts = {}) {
   const loadId = ++Player.loadId;
   Player.wantPlay = autoplay;
   Player.pipResumeTries = 0;
-  if (nativeAvailable() && Player._fallbackFor !== s.videoId) {
+  if (false && nativeAvailable() && Player._fallbackFor !== s.videoId) { // native dormant
     Player.engine = 'native';
     try { if (Player.yt && Player.ready) Player.yt.pauseVideo(); } catch {}
     stopAudio();
