@@ -100,6 +100,7 @@ a { color: inherit; }
 #app {
   display: flex;
   height: 100vh;
+  height: 100dvh;
   padding: 8px;
   gap: 8px;
   background: var(--bg);
@@ -784,7 +785,8 @@ html[data-theme="light"] .detail-head {
   background: var(--bg);
   background-image: linear-gradient(0deg, rgba(var(--player-accent, 128, 128, 128), 0) 0%, rgba(var(--player-accent, 128, 128, 128), 0.20) 100%);
   display: grid; grid-template-columns: 1fr 2fr 1fr; align-items: center;
-  padding: 0 16px; z-index: 40; gap: 16px;
+  padding: 0 16px; z-index: 55; gap: 16px;
+  pointer-events: auto; touch-action: manipulation; isolation: isolate;
   border-top: 1px solid color-mix(in srgb, var(--text) 6%, transparent);
   transition: background-image 0.5s ease;
   animation: slideUpBar 0.34s var(--ease) both;
@@ -1787,3 +1789,12 @@ body.app-pip #app-pip-card { display: flex; flex-direction: column; height: 100v
 #app-pip-card .apc-meta { padding: 10px 14px 14px; background: #121212; }
 #app-pip-card .apc-title { color: #fff; font-weight: 700; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #app-pip-card .apc-artist { color: #b3b3b3; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Miniplayer harus selalu menerima ketukan di atas daftar lagu/nav:
+   tombolnya lapisan teratas di dalam kartu, target sentuh penuh. */
+#miniplayer button, #miniplayer input, #miniplayer .pb-bar { position: relative; z-index: 2; pointer-events: auto; touch-action: manipulation; }
+#miniplayer .pb-left, #miniplayer .pb-center, #miniplayer .pb-right { position: relative; z-index: 1; }
+@media (max-width: 860px) {
+  #miniplayer { z-index: 55; }
+  #miniplayer .icon-btn, #miniplayer .play-circle { min-width: 44px; min-height: 44px; }
+}

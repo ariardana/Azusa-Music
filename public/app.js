@@ -4678,6 +4678,7 @@ if (sideQBtn) sideQBtn.addEventListener('click', () => { openNowPlaying(); switc
 const sideQClr = $('#side-q-clear');
 if (sideQClr) sideQClr.addEventListener('click', (e) => { e.stopPropagation(); clearUserQueue(); });
 $('#miniplayer').addEventListener('click', (e) => {
+  e.stopPropagation(); // ketukan miniplayer tidak pernah tembus ke lagu di belakang
   if (e.target.closest('button, input, .pb-bar, .pb-seek')) return;
   Player.pending = null;
   renderNowPlaying();
