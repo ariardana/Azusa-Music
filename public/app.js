@@ -342,8 +342,8 @@ function applyAccent(id) {
    Publishable key memang publik; keamanan ada di RLS.
    ============================================================ */
 const Account = (() => {
-  const SUPABASE_URL = 'https://hqhnxrprikfrqvckngmm.supabase.co';
-  const SUPABASE_KEY = 'sb_publishable_IcQHIidfwAiQOw-esi1OqA_U-bdDTM5';
+  const SUPABASE_URL = 'https://vexdikewrsbtvapeexom.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_oG4dXGO6ksI-953ZhNiqbQ_BOMKRAmY';
   let sb = null;
   let user = null;
   let profile = null;
