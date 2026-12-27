@@ -1792,9 +1792,17 @@ body.app-pip #app-pip-card { display: flex; flex-direction: column; height: 100v
 
 /* Miniplayer harus selalu menerima ketukan di atas daftar lagu/nav:
    tombolnya lapisan teratas di dalam kartu, target sentuh penuh. */
-#miniplayer button, #miniplayer input, #miniplayer .pb-bar { position: relative; z-index: 2; pointer-events: auto; touch-action: manipulation; }
-#miniplayer .pb-left, #miniplayer .pb-center, #miniplayer .pb-right { position: relative; z-index: 1; }
+#miniplayer button, #miniplayer input { position: relative; z-index: 2; pointer-events: auto; touch-action: manipulation; }
+#miniplayer .pb-left, #miniplayer .pb-right { position: relative; z-index: 1; }
+/* pb-center HARUS static: kalau relative, progress absolut (.pb-seek)
+   menempel ke kolom tombol, bukan tepi bawah kartu. */
+#miniplayer .pb-center { position: static; }
 @media (max-width: 860px) {
   #miniplayer { z-index: 55; }
   #miniplayer .icon-btn, #miniplayer .play-circle { min-width: 44px; min-height: 44px; }
+  #miniplayer .pb-seek {
+    position: absolute; left: 12px; right: 12px; bottom: 4px;
+    width: auto; z-index: 1; pointer-events: none;
+  }
+  #miniplayer .pb-bar { height: 2.5px; pointer-events: none; }
 }
