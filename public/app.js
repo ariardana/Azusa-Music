@@ -1110,8 +1110,19 @@ const Account = (() => {
     });
   }
 
+  /* Access token sesi untuk fallback proxy stream server Azusa
+     (proxy mewajibkan JWT Supabase user yang login). */
+  async function accessToken() {
+    try {
+      const c = client();
+      if (!c) return null;
+      const { data } = await c.auth.getSession();
+      return (data && data.session && data.session.access_token) || null;
+    } catch { return null; }
+  }
+
   return {
-    boot,
+    boot, accessToken,
     get user() { return user; },
     syncFav, syncPlaylistCreate, syncPlaylistRename, syncPlaylistDelete,
     syncTrackAdd, syncTrackRemove, syncTrackOrder, syncSaved, syncHistory,
@@ -1701,8 +1712,13 @@ async function fetchProxyBlobUrl(proxyUrl, videoId) {
   Player._proxyAbort = c;
   const t = setTimeout(() => c.abort(), 90000);
   try {
+    const token = await Account.accessToken();
     const r = await fetch(`${proxyUrl}/stream?v=${encodeURIComponent(videoId)}`, {
-      headers: { 'X-Pinggy-No-Screen': 'true' }, signal: c.signal,
+      headers: {
+        'X-Pinggy-No-Screen': 'true',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      signal: c.signal,
     });
     if (!r.ok) throw new Error('proxy ' + r.status);
     const ct = (r.headers.get('content-type') || '').toLowerCase();
